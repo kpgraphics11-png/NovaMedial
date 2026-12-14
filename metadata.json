@@ -1,0 +1,9 @@
+{
+  "name": "NOVA — Social Universe",
+  "description": "Complete cross-device social network with real-time chat, calls, stories, and verified profiles.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>NOVA — Social Universe</title>
+    <script>
+      // Benign WebSocket shim and error suppressor for Vite HMR in AI Studio sandboxed iframe
+      (function() {
+        if (typeof window === 'undefined') return;
+
+        // Global unhandled error suppression for Vite HMR
+        window.addEventListener('error', function(event) {
+          if (event && (
+            (event.message && (event.message.includes('WebSocket') || event.message.includes('@vite/client'))) ||
+            (event.filename && event.filename.includes('@vite/client'))
+          )) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            return true;
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(event) {
+          if (event && event.reason && (
+            String(event.reason).includes('WebSocket') ||
+            String(event.reason).includes('@vite/client')
+          )) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+        }, true);
+
+        // Safe mock for Vite HMR WebSocket so it stays cleanly opened and never errors
+        try {
+          var NativeWebSocket = window.WebSocket;
+          if (NativeWebSocket) {
+            window.WebSocket = function(url, protocols) {
+              var isViteHmr = (
+                (typeof protocols === 'string' && (protocols.indexOf('vite-hmr') !== -1 || protocols.indexOf('vite-ping') !== -1)) ||
+                (Array.isArray(protocols) && (protocols.indexOf('vite-hmr') !== -1 || protocols.indexOf('vite-ping') !== -1)) ||
+                (typeof url === 'string' && (url.indexOf('vite') !== -1 || url.indexOf(':24678') !== -1 || url.indexOf('token=') !== -1))
+              );
+
+              if (isViteHmr) {
+                var dummy = {
+                  binaryType: 'blob',
+                  bufferedAmount: 0,
+                  extensions: '',
+                  protocol: 'vite-hmr',
+                  readyState: 1, // WebSocket.OPEN
+                  url: String(url),
+                  CONNECTING: 0,
+                  OPEN: 1,
+                  CLOSING: 2,
+                  CLOSED: 3,
+                  send: function() {},
+                  close: function() {
+                    this.readyState = 3;
+                    if (typeof this.onclose === 'function') {
+                      try { this.onclose(new Event('close')); } catch (e) {}
+                    }
+                  },
+                  addEventListener: function(type, listener) {
+                    if (type === 'open') {
+                      setTimeout(function() {
+                        try { listener(new Event('open')); } catch (e) {}
+                      }, 20);
+                    }
+                  },
+                  removeEventListener: function() {},
+                  dispatchEvent: function() { return true; },
+                  onopen: null,
+                  onmessage: null,
+                  onerror: null,
+                  onclose: null
+                };
+
+                setTimeout(function() {
+                  if (typeof dummy.onopen === 'function') {
+                    try { dummy.onopen(new Event('open')); } catch (e) {}
+                  }
+                }, 20);
+
+                return dummy;
+              }
+
+              return new NativeWebSocket(url, protocols);
+            };
+
+            window.WebSocket.prototype = NativeWebSocket.prototype;
+            window.WebSocket.CONNECTING = 0;
+            window.WebSocket.OPEN = 1;
+            window.WebSocket.CLOSING = 2;
+            window.WebSocket.CLOSED = 3;
+          }
+        } catch (e) {}
+
+        // Capture PWA install prompt early before Splash or React mounts
+        try {
+          window.__novaDeferredPrompt = null;
+          window.addEventListener('beforeinstallprompt', function(e) {
+            e.preventDefault();
+            window.__novaDeferredPrompt = e;
+            window.dispatchEvent(new Event('nova-pwa-ready'));
+          });
+          window.addEventListener('appinstalled', function() {
+            window.__novaDeferredPrompt = null;
+          });
+        } catch (e) {}
+      })();
+    </script>
+    <meta name="description" content="Complete cross-device social network with real-time chat, calls, stories, and verified profiles." />
+    <meta property="og:title" content="NOVA — Social Universe" />
+    <meta property="og:description" content="Complete cross-device social network with real-time chat, calls, stories, and verified profiles." />
+    <meta property="og:image" content="/nova-logo-v3.png" />
+    <meta name="application-name" content="NOVA" />
+    <meta name="theme-color" content="#0A0A0C" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="NOVA" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <link rel="icon" sizes="192x192" type="image/png" href="/nova-icon-192-v3.png" />
+    <link rel="icon" sizes="512x512" type="image/png" href="/nova-icon-512-v3.png" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico?v=nl3" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=nl3" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <script>
+      (function() {
+        try {
+          var saved = localStorage.getItem('nova_theme');
+          if (saved === 'light') {
+            document.documentElement.classList.remove('dark');
+            document.documentElement.setAttribute('data-theme', 'light');
+          } else {
+            document.documentElement.classList.add('dark');
+            document.documentElement.setAttribute('data-theme', 'dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <style>
+      :root {
+        --app-bg: #0A0A0C;
+        --app-text: #F4F4F5;
+        color-scheme: dark;
+      }
+      html.light, :root.light, [data-theme="light"] {
+        --app-bg: #F8F9FA;
+        --app-text: #111827;
+        color-scheme: light;
+      }
+      html.dark, :root.dark, [data-theme="dark"] {
+        --app-bg: #0A0A0C;
+        --app-text: #F4F4F5;
+        color-scheme: dark;
+      }
+      html, body {
+        width: 100% !important;
+        max-width: 100vw !important;
+        overflow-x: clip !important;
+        background-color: var(--app-bg) !important;
+        color: var(--app-text) !important;
+        font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+        margin: 0;
+        padding: 0;
+        -webkit-text-size-adjust: 100%;
+        transition: background-color 0.2s ease, color 0.2s ease;
+      }
+      #root {
+        width: 100% !important;
+        max-width: 100vw !important;
+        overflow-x: clip !important;
+        min-height: 100vh;
+        min-height: 100dvh;
+        background-color: var(--app-bg) !important;
+        color: var(--app-text) !important;
+      }
+    </style>
+  </head>
+  <body class="overflow-x-clip antialiased min-h-screen w-full transition-colors duration-200">
+    <div id="root">
+      <div
+        id="nova-pre-splash"
+        style="position:fixed;inset:0;z-index:9999;background:#070a12;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,sans-serif;"
+      >
+        <div style="width:128px;height:128px;border-radius:28px;background:#141720;border:1px solid rgba(168,85,247,0.35);box-shadow:0 20px 50px rgba(147,51,234,0.35);overflow:hidden;display:flex;align-items:center;justify-content:center;">
+          <img
+            src="/nova-logo-v3.png"
+            alt="NOVA"
+            style="width:100%;height:100%;object-fit:cover;display:block;"
+          />
+        </div>
+        <div style="margin-top:20px;font-size:36px;font-weight:900;letter-spacing:-0.02em;color:#e9d5ff;">NOVA</div>
+        <div style="margin-top:4px;font-size:12px;font-weight:600;letter-spacing:0.18em;text-transform:uppercase;color:#9ca3af;">Social Universe</div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
