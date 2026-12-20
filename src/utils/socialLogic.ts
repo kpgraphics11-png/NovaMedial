@@ -2978,6 +2978,7 @@ export function shouldSyncYouTubeNativeRate(params: {
 export function getWatchSpeedHudDisplay(params: {
   requestedSpeed: number;
   useOfflinePlayback: boolean;
+  useNativeStream?: boolean;
   isPlaying: boolean;
   confirmedYtRate?: number | null;
 }): {
@@ -3012,6 +3013,17 @@ export function getWatchSpeedHudDisplay(params: {
         plan.requestedRate > 2.0
           ? `Playing offline MP4 natively at smooth ${speedText}x audio & video (zero seek lag).`
           : null,
+      isHybridAbove2x: false,
+      isRateSyncing: false,
+      ytTargetRate: plan.requestedRate
+    };
+  }
+
+  if (params.useNativeStream) {
+    return {
+      pillLabel: `${speedText}x`,
+      detailBadge: `${speedText}x Smooth Native`,
+      explanationText: null,
       isHybridAbove2x: false,
       isRateSyncing: false,
       ytTargetRate: plan.requestedRate
@@ -7001,10 +7013,27 @@ export function estimateWatchDownloadSizeLabel(
   return `~${mb >= 20 ? Math.round(mb) : mb.toFixed(1)} MB`;
 }
 
+export function detectWatchActualQualityLabel(
+  videoWidth?: number | null,
+  videoHeight?: number | null,
+  fallback?: WatchDownloadQuality | null
+): WatchDownloadQuality | null {
+  const w = Number(videoWidth || 0);
+  const h = Number(videoHeight || 0);
+  if (w <= 0 && h <= 0) return fallback ?? null;
+  const shortEdge = w > 0 && h > 0 ? Math.min(w, h) : Math.max(w, h);
+  if (shortEdge >= 1000) return '1080p';
+  if (shortEdge >= 680) return '720p';
+  if (shortEdge >= 440) return '480p';
+  if (shortEdge > 0) return '360p';
+  return fallback ?? null;
+}
+
 export function selectYouTubeVideoFormatForQuality(params: {
   formats?: any[];
   adaptiveFormats?: any[];
   quality?: unknown;
+  preferProgressive?: boolean;
 }): {
   url: string;
   audioUrl?: string;
@@ -7032,12 +7061,19 @@ export function selectYouTubeVideoFormatForQuality(params: {
     audioCandidates.find((f: any) => String(f?.mimeType || '').includes('mp4a')) || audioCandidates[0];
 
   const getFmtHeight = (f: any): number => {
-    const h = Number(f?.height || 0);
-    if (h > 0) return h;
+    // 1. Prefer explicit qualityLabel (accurately reflects 360p/480p/720p/1080p for both 16:9 and 9:16 vertical Shorts)
     const ql = String(f?.qualityLabel || '').match(/(\d{3,4})p/);
     if (ql?.[1]) return Number(ql[1]);
-    if (Number(f?.itag) === 18) return 360;
-    if (Number(f?.itag) === 22) return 720;
+    // 2. For vertical videos (width < height), resolution tier matches the short edge (e.g. 720x1280 -> 720p)
+    const w = Number(f?.width || 0);
+    const h = Number(f?.height || 0);
+    if (w > 0 && h > 0) return Math.min(w, h);
+    if (h > 0) return h;
+    const itag = Number(f?.itag);
+    if (itag === 18 || itag === 134 || itag === 396) return 360;
+    if (itag === 135 || itag === 397) return 480;
+    if (itag === 22 || itag === 136 || itag === 398) return 720;
+    if (itag === 137 || itag === 399) return 1080;
     return 0;
   };
 
@@ -7049,6 +7085,25 @@ export function selectYouTubeVideoFormatForQuality(params: {
       actualHeight: getFmtHeight(exactProg) || targetHeight,
       approxDurationMs: Number(exactProg?.approxDurationMs || 0) || undefined
     };
+  }
+
+  // 1b. When live-streaming (<video> src), prefer any ready progressive MP4 over adaptive muxing for <500ms playback start
+  if (params.preferProgressive && progressive.length > 0) {
+    const sortedProg = [...progressive].sort((a: any, b: any) => {
+      const ha = getFmtHeight(a) || 360;
+      const hb = getFmtHeight(b) || 360;
+      const diffA = Math.abs(ha - targetHeight) + (ha > targetHeight ? 150 : 0);
+      const diffB = Math.abs(hb - targetHeight) + (hb > targetHeight ? 150 : 0);
+      return diffA - diffB;
+    });
+    const bestProg = sortedProg[0];
+    if (bestProg?.url) {
+      return {
+        url: bestProg.url,
+        actualHeight: getFmtHeight(bestProg) || 360,
+        approxDurationMs: Number(bestProg?.approxDurationMs || 0) || undefined
+      };
+    }
   }
 
   // 2. Best adaptive H.264/MP4 + audio whose height <= targetHeight (so 1080p/480p aren't downgraded to progressive 360p)
@@ -7273,5 +7328,333 @@ export function shouldNormalizeUploadedVideo(probe: {
   return { mode: 'none' };
 }
 
+export type WatchGestureSide = 'brightness' | 'volume';
 
+export function resolveWatchSwipeGestureSide(params: {
+  clientX: number;
+  clientY: number;
+  rect: { left: number; top: number; width: number; height: number };
+  rotateDeg?: number;
+}): {
+  side: WatchGestureSide;
+  visualHeightPx: number;
+} {
+  const { clientX, clientY, rect, rotateDeg = 0 } = params;
+  const w = Math.max(1, rect.width || 1);
+  const h = Math.max(1, rect.height || 1);
 
+  if (rotateDeg === 90) {
+    const relY = (clientY - rect.top) / h;
+    return {
+      side: relY < 0.5 ? 'brightness' : 'volume',
+      visualHeightPx: w
+    };
+  }
+  if (rotateDeg === -90) {
+    const relY = (clientY - rect.top) / h;
+    return {
+      side: relY >= 0.5 ? 'brightness' : 'volume',
+      visualHeightPx: w
+    };
+  }
+  const relX = (clientX - rect.left) / w;
+  return {
+    side: relX < 0.5 ? 'brightness' : 'volume',
+    visualHeightPx: h
+  };
+}
+
+export function mapWatchSwipeDeltasToVisualAxes(params: {
+  dxScreen: number;
+  dyScreen: number;
+  rotateDeg?: number;
+}): { visualRightPx: number; visualUpPx: number } {
+  const { dxScreen, dyScreen, rotateDeg = 0 } = params;
+  if (rotateDeg === 90) {
+    return {
+      visualRightPx: dyScreen,
+      visualUpPx: dxScreen
+    };
+  }
+  if (rotateDeg === -90) {
+    return {
+      visualRightPx: -dyScreen,
+      visualUpPx: -dxScreen
+    };
+  }
+  return {
+    visualRightPx: dxScreen,
+    visualUpPx: -dyScreen
+  };
+}
+
+export function computeWatchGestureLevel(params: {
+  startPercent: number;
+  visualUpPx: number;
+  visualHeightPx: number;
+  maxPercent?: number;
+}): number {
+  const maxPct =
+    typeof params.maxPercent === 'number' && Number.isFinite(params.maxPercent) && params.maxPercent > 0
+      ? Math.round(params.maxPercent)
+      : 100;
+  const start = Math.max(0, Math.min(maxPct, Math.round(params.startPercent)));
+  const span = Math.max(120, Math.min(340, (params.visualHeightPx || 240) * 0.72));
+  const deltaPct = Math.round((params.visualUpPx / span) * 100);
+  return Math.max(0, Math.min(maxPct, start + deltaPct));
+}
+
+export function computeWatchAudioGainConfig(volumePercent: number): {
+  clampedPercent: number;
+  elementVolume: number;
+  webAudioGain: number;
+  needsWebAudioBoost: boolean;
+  ytVolumePercent: number;
+  bassGainDb: number;
+  clarityGainDb: number;
+  limiterThresholdDb: number;
+} {
+  const clamped = Math.max(
+    0,
+    Math.min(200, Number.isFinite(volumePercent) ? Math.round(volumePercent) : 100)
+  );
+  const needsBoost = clamped > 100;
+  const boostRatio = needsBoost ? (clamped - 100) / 100 : 0;
+  // Perceived loudness is logarithmic: +10.1 dB (3.2x linear gain) at 200% feels genuinely 2x louder,
+  // paired with a peak-only limiter at -1.5 dB (never -14 dB) so volume is never squashed back down.
+  const webAudioGain = needsBoost ? Number((1 + boostRatio * 2.2).toFixed(3)) : 1;
+  return {
+    clampedPercent: clamped,
+    elementVolume: Number(Math.min(1, clamped / 100).toFixed(3)),
+    webAudioGain,
+    needsWebAudioBoost: needsBoost,
+    ytVolumePercent: Math.min(100, clamped),
+    bassGainDb: Number((boostRatio * 2.4).toFixed(2)),
+    clarityGainDb: Number((boostRatio * 3.0).toFixed(2)),
+    limiterThresholdDb: -1.5
+  };
+}
+
+export function mapWatchBrightnessPercentToVisualStyle(percent: number): {
+  clampedPercent: number;
+  cssBrightness: number;
+  dimOverlayOpacity: number;
+} {
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(percent) ? Math.round(percent) : 80));
+  if (clamped === 80) {
+    return { clampedPercent: 80, cssBrightness: 1, dimOverlayOpacity: 0 };
+  }
+  if (clamped < 80) {
+    const ratio = clamped / 80;
+    return {
+      clampedPercent: clamped,
+      cssBrightness: Number((0.25 + 0.75 * ratio).toFixed(3)),
+      dimOverlayOpacity: Number(((1 - ratio) * 0.65).toFixed(3))
+    };
+  }
+  const boostRatio = (clamped - 80) / 20;
+  return {
+    clampedPercent: clamped,
+    cssBrightness: Number((1 + boostRatio * 0.4).toFixed(3)),
+    dimOverlayOpacity: 0
+  };
+}
+
+export type MusifyRepeatMode = 'off' | 'all' | 'one';
+export type MusifyEqPresetId =
+  | 'flat'
+  | 'bassBoost'
+  | 'vocal'
+  | 'bollywoodClub'
+  | 'phonkNight'
+  | 'acoustic';
+
+export const MUSIFY_EQ_FREQUENCIES = [60, 230, 910, 3600, 14000] as const;
+
+export const MUSIFY_EQ_PRESETS: Record<
+  MusifyEqPresetId,
+  { label: string; bands: [number, number, number, number, number] }
+> = {
+  flat: { label: 'Flat', bands: [0, 0, 0, 0, 0] },
+  bassBoost: { label: 'Bass Boost', bands: [6, 4, 0, 1, 2] },
+  vocal: { label: 'Vocal Clarity', bands: [-1, 1, 3, 4.5, 2.5] },
+  bollywoodClub: { label: 'Club Party', bands: [5, 2.5, -0.5, 3, 4] },
+  phonkNight: { label: 'Phonk & Gym', bands: [7, 4.5, -1, 2.5, 3.5] },
+  acoustic: { label: 'Acoustic Warmth', bands: [2, 3, 1.5, 2, 1] }
+};
+
+export interface MusifyTrackLike {
+  id: string;
+  title: string;
+  artist: string;
+  genre?: string;
+  cover?: string;
+  url: string;
+  duration?: number;
+  totalDuration?: number;
+  isFullSong?: boolean;
+}
+
+export function splitMusifyArtistsList(artistField: string): string[] {
+  const raw = String(artistField || '').trim();
+  if (!raw) return [];
+  const parts = raw
+    .split(/\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|\band\b|\|)\s*/i)
+    .map((p) => p.replace(/\s+/g, ' ').trim())
+    .filter((p) => p.length >= 2 && !/^(unknown|artist|various artists|indian artist)$/i.test(p));
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const part of parts) {
+    const key = part.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(part);
+  }
+  return unique;
+}
+
+export function rankMusifyTracksByArtists<T extends MusifyTrackLike>(
+  tracks: T[],
+  favoriteArtists: string[],
+  likedTrackIds: string[] = []
+): T[] {
+  const favClean = (favoriteArtists || [])
+    .map((a) => String(a || '').trim().toLowerCase())
+    .filter(Boolean);
+  const favSet = new Set(favClean);
+  const likedSet = new Set(likedTrackIds || []);
+
+  if (favSet.size === 0 && likedSet.size === 0) {
+    return [...tracks];
+  }
+
+  const preferredGenres = new Map<string, number>();
+  if (favSet.size > 0) {
+    for (const t of tracks) {
+      const artists = splitMusifyArtistsList(t.artist).map((a) => a.toLowerCase());
+      if (artists.some((a) => favSet.has(a)) && t.genre) {
+        preferredGenres.set(t.genre.toLowerCase(), (preferredGenres.get(t.genre.toLowerCase()) || 0) + 1);
+      }
+    }
+  }
+
+  return tracks
+    .map((track, idx) => {
+      const artists = splitMusifyArtistsList(track.artist).map((a) => a.toLowerCase());
+      let score = 0;
+      if (artists.length > 0 && favSet.has(artists[0])) {
+        score += 120;
+      }
+      for (const a of artists) {
+        if (favSet.has(a)) {
+          score += 60;
+        } else {
+          for (const fav of favClean) {
+            if (fav.length >= 4 && a.includes(fav)) score += 35;
+          }
+        }
+      }
+      if (likedSet.has(track.id)) {
+        score += 25;
+      }
+      const gKey = String(track.genre || '').toLowerCase();
+      if (gKey && preferredGenres.has(gKey)) {
+        score += Math.min(18, preferredGenres.get(gKey)! * 2);
+      }
+      return { track, score, idx };
+    })
+    .sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+    .map((row) => row.track);
+}
+
+export function buildMusifyShuffleOrder<T extends { id: string }>(
+  tracks: T[],
+  anchorTrackId?: string
+): T[] {
+  const list = Array.isArray(tracks) ? [...tracks] : [];
+  if (list.length <= 1) return list;
+  let anchor: T | null = null;
+  const rest: T[] = [];
+  for (const item of list) {
+    if (anchorTrackId && !anchor && item.id === anchorTrackId) {
+      anchor = item;
+    } else {
+      rest.push(item);
+    }
+  }
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = rest[i];
+    rest[i] = rest[j];
+    rest[j] = tmp;
+  }
+  return anchor ? [anchor, ...rest] : rest;
+}
+
+export function computeNextMusifyTrackIndex(params: {
+  currentIndex: number;
+  queueLength: number;
+  repeatMode: MusifyRepeatMode;
+  direction: 'next' | 'prev';
+  manual?: boolean;
+}): number | null {
+  const { currentIndex, queueLength, repeatMode, direction, manual = false } = params;
+  if (!Number.isFinite(queueLength) || queueLength <= 0) return null;
+  const idx = Math.max(0, Math.min(queueLength - 1, Math.floor(currentIndex)));
+
+  if (!manual && repeatMode === 'one') {
+    return idx;
+  }
+
+  if (direction === 'prev') {
+    if (idx > 0) return idx - 1;
+    return repeatMode === 'all' || manual ? queueLength - 1 : 0;
+  }
+
+  if (idx + 1 < queueLength) {
+    return idx + 1;
+  }
+  if (repeatMode === 'all') {
+    return 0;
+  }
+  return null;
+}
+
+export function clampMusicSeekTime(targetSec: number, durationSec: number): number {
+  const maxDur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0;
+  const raw = Number.isFinite(targetSec) ? targetSec : 0;
+  if (maxDur <= 0) return Math.max(0, raw);
+  return Math.max(0, Math.min(maxDur, Number(raw.toFixed(2))));
+}
+
+export function stepMusicSeekTime(currentSec: number, deltaSec: number, durationSec: number): number {
+  const cur = Number.isFinite(currentSec) ? currentSec : 0;
+  const delta = Number.isFinite(deltaSec) ? deltaSec : 0;
+  return clampMusicSeekTime(cur + delta, durationSec);
+}
+
+export function computeMusicProgressPercent(currentSec: number, durationSec: number): number {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return 0;
+  const clamped = clampMusicSeekTime(currentSec, durationSec);
+  return Math.max(0, Math.min(100, Number(((clamped / durationSec) * 100).toFixed(2))));
+}
+
+export function resolveMusifyOnboardingCompleted(params: {
+  localCompleted: boolean;
+  serverCompleted?: boolean;
+  localFavoriteArtists?: string[];
+  serverFavoriteArtists?: string[];
+}): boolean {
+  if (params.localCompleted || Boolean(params.serverCompleted)) return true;
+  if (Array.isArray(params.localFavoriteArtists) && params.localFavoriteArtists.length > 0) return true;
+  if (Array.isArray(params.serverFavoriteArtists) && params.serverFavoriteArtists.length > 0) return true;
+  return false;
+}
+
+export function isSpamKaraokeArtist(name: string): boolean {
+  const lower = String(name || '').trim().toLowerCase();
+  if (!lower || lower.length < 2) return true;
+  return /\b(karaoke|covered up|basston|hyperave|backing tracks?|atlantic notes|luke muzzic|tribute band|prosound karaoke|ameritz|arcade player|8-bit arcade|piano tribute|lullaby)\b/i.test(
+    lower
+  );
+}

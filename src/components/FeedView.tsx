@@ -1779,7 +1779,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   onClick={() => onNavigate('watch')}
                   className="p-2.5 rounded-xl bg-zinc-100/80 dark:bg-[#18181D] hover:bg-zinc-200/80 dark:hover:bg-zinc-800 text-left transition-colors cursor-pointer"
                 >
-                  <i className="fa-brands fa-youtube text-red-500 text-sm mb-1 block"></i>
+                  <i className="fa-solid fa-play text-red-500 text-sm mb-1 block"></i>
                   <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 block">
                     Watch 4x
                   </span>

@@ -6,13 +6,13 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import dns from 'node:dns';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import nodemailer from 'nodemailer';
 import dotenv from 'dotenv';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { computeUnreadMessageCount, filterPendingCallSignals, pruneNonExistentUserGraph, identifyEmailCandidate, isIitdhEmail, canEmailCreateAccount, upsertEmailApprovalRequest, decideEmailApprovalRequest, getApprovedEmailSet, isStealthAdminAccount, canMessageUser, canViewPrivateFollowLists, isMutualFollow, upsertStoryReaction, rankWatchRecommendations, formatWhatsAppDirectUrl, formatDeviceLabel, findLoginCandidateUser, detectMusicGenre, normalizeSaavnSongResult, maskEmailAddress, validateAdminMultiGmailConfig, resolveAdminNextVerificationStep, DEFAULT_BANNER_DATA_URI, DEFAULT_AUDIO_COVER_DATA_URI, upsertContentViewerRecord, extractYouTubeVideoId, extractYouTubeChannelIdentifier, parseYouTubeSearchHtml, parseYouTubeSearchChannelsHtml, parseYouTubeChannelHtml, canAccessSharedContent, normalizePhoneDigits, isBlockedBetween, canViewViewerIdentities, canViewDownloadsList, formatCallLogMessageText, decodeHtmlEntities, upsertRecentQuery, removeRecentQuery, upsertRecentPerson, removeRecentPerson, createWebSearchAuditEntry, extractGroundingWebSources, isPublicWebUrl, parseReadableHtmlDocument, normalizeAttachedSongPayload, normalizeSongTimelineSegmentsPayload, getSongSegmentsMaxEndSec, canModifyComment, extractRunnableHtmlApp, normalizeAiImageSvg, parseGoogleInstantToolQuery, extractDirectSiteCandidate, extractBingNewsRealUrl, rankAndMergeWebResults, rewriteHtmlForInAppProxy, decodeProxyOriginToken, rewriteCssForInAppProxy, filterBotFallbackLinks, normalizeLocationUpdatePayload, buildReportGmailComposeUrl, PROBLEM_REPORT_TARGET_EMAIL, isMessageHiddenByHistoryControl, parseDuckDuckGoHtmlResults, parseDuckDuckGoLiteResults, parseBingRssSearchResults, isCodingOrTechSearchQuery, detectUpstreamBotChallenge, isJinaBotStubContent, parseBase64DataUri, matchUserSearchCandidate, maskEmailForSearchHint, extractQueryTermFromSiteUrl, parseSiteScopedQuery, buildBotFallbackQuickLinks, selectWatchCacheFilesToPrune, sanitizeHttpDispositionAsciiFilename, normalizeWatchDownloadQuality, getWatchQualityOrder, selectYouTubeVideoFormatForQuality, computeBoundedByteRange, shouldNormalizeUploadedVideo, matchesArtistFilter, matchesMusicSearchQuery, normalizeMusicSearchQuery, type WatchDownloadQuality, type EmailApprovalRecord, type WebSearchAuditEntry, type SearchAuditCategory, type RankedWebResultItem, type RecentPersonRecord } from './src/utils/socialLogic.ts';
+import { computeUnreadMessageCount, filterPendingCallSignals, pruneNonExistentUserGraph, identifyEmailCandidate, isIitdhEmail, canEmailCreateAccount, upsertEmailApprovalRequest, decideEmailApprovalRequest, getApprovedEmailSet, isStealthAdminAccount, canMessageUser, canViewPrivateFollowLists, isMutualFollow, upsertStoryReaction, rankWatchRecommendations, formatWhatsAppDirectUrl, formatDeviceLabel, findLoginCandidateUser, detectMusicGenre, normalizeSaavnSongResult, maskEmailAddress, validateAdminMultiGmailConfig, resolveAdminNextVerificationStep, DEFAULT_BANNER_DATA_URI, DEFAULT_AUDIO_COVER_DATA_URI, upsertContentViewerRecord, extractYouTubeVideoId, extractYouTubeChannelIdentifier, parseYouTubeSearchHtml, parseYouTubeSearchChannelsHtml, parseYouTubeChannelHtml, canAccessSharedContent, normalizePhoneDigits, isBlockedBetween, canViewViewerIdentities, canViewDownloadsList, formatCallLogMessageText, decodeHtmlEntities, upsertRecentQuery, removeRecentQuery, upsertRecentPerson, removeRecentPerson, createWebSearchAuditEntry, extractGroundingWebSources, isPublicWebUrl, parseReadableHtmlDocument, normalizeAttachedSongPayload, normalizeSongTimelineSegmentsPayload, getSongSegmentsMaxEndSec, canModifyComment, extractRunnableHtmlApp, normalizeAiImageSvg, parseGoogleInstantToolQuery, extractDirectSiteCandidate, extractBingNewsRealUrl, rankAndMergeWebResults, rewriteHtmlForInAppProxy, decodeProxyOriginToken, rewriteCssForInAppProxy, filterBotFallbackLinks, normalizeLocationUpdatePayload, buildReportGmailComposeUrl, PROBLEM_REPORT_TARGET_EMAIL, isMessageHiddenByHistoryControl, parseDuckDuckGoHtmlResults, parseDuckDuckGoLiteResults, parseBingRssSearchResults, isCodingOrTechSearchQuery, detectUpstreamBotChallenge, isJinaBotStubContent, parseBase64DataUri, matchUserSearchCandidate, maskEmailForSearchHint, extractQueryTermFromSiteUrl, parseSiteScopedQuery, buildBotFallbackQuickLinks, selectWatchCacheFilesToPrune, sanitizeHttpDispositionAsciiFilename, normalizeWatchDownloadQuality, getWatchQualityHeight, getWatchQualityOrder, selectYouTubeVideoFormatForQuality, computeBoundedByteRange, shouldNormalizeUploadedVideo, matchesArtistFilter, matchesMusicSearchQuery, normalizeMusicSearchQuery, splitMusifyArtistsList, rankMusifyTracksByArtists, isSpamKaraokeArtist, type WatchDownloadQuality, type EmailApprovalRecord, type WebSearchAuditEntry, type SearchAuditCategory, type RankedWebResultItem, type RecentPersonRecord } from './src/utils/socialLogic.ts';
 import { normalizeMediaEditConfig } from './src/utils/mediaEditor.ts';
 import { computeUserLiveOnline } from './src/utils/presence.ts';
 import {
@@ -26,10 +26,24 @@ import type { MediaEditConfig } from './src/types/index.ts';
 import { parseRecoverableDbJson } from './src/utils/dbJsonRecovery.ts';
 import { resolveServerPort } from './src/utils/serverPort.ts';
 import {
+  discoverLiveMusicCatalogPage,
+  fetchJioSaavnTrendingSongs,
+  resolveBestFullAudioForVideo,
   searchAudiusFullTracks,
   searchJioSaavnDirectSongs,
   searchSoundCloudFullTracks
 } from './src/utils/fullAudioResolver.ts';
+import {
+  isAllowedAudioStreamHost,
+  isLikelyHollywoodTrack,
+  searchDailymotionPublicVideos,
+  searchPublicDomainMovies,
+  searchSilentMusicCatalog
+} from './src/utils/ytMusicCatalog.ts';
+import {
+  extractAiFollowUps,
+  extractHostnameLabel
+} from './src/utils/safeMarkdown.ts';
 
 dotenv.config();
 
@@ -597,6 +611,15 @@ interface DatabaseSchema {
     watchedAt: number;
     watchCount: number;
   }>>;
+  musifyProfiles?: Record<string, {
+    favoriteArtists: string[];
+    likedTrackIds: string[];
+    likedTracks: any[];
+    playlists: any[];
+    recentlyPlayed: any[];
+    onboardingCompleted: boolean;
+    updatedAt: number;
+  }>;
   userLocations?: Record<string, {
     uid: string;
     username: string;
@@ -659,6 +682,7 @@ const initialDb: DatabaseSchema = {
   supportTickets: [],
   problemReports: [],
   watchHistory: {},
+  musifyProfiles: {},
   userLocations: {},
   whatsappThreads: {},
   emailApprovalRequests: []
@@ -753,6 +777,7 @@ function loadDb(): DatabaseSchema {
           if (!parsed.supportTickets) parsed.supportTickets = [];
           if (!parsed.problemReports) parsed.problemReports = [];
           if (!parsed.watchHistory) parsed.watchHistory = {};
+          if (!parsed.musifyProfiles) parsed.musifyProfiles = {};
           if (!parsed.userLocations) parsed.userLocations = {};
           if (!parsed.emailApprovalRequests) parsed.emailApprovalRequests = [];
 
@@ -4918,7 +4943,7 @@ async function startServer() {
     snippetEnd: t.snippetEnd
   });
 
-  app.get('/api/music/catalog', (req: Request, res: Response) => {
+  app.get('/api/music/catalog', async (req: Request, res: Response) => {
     const cat = loadExpandedMusicCatalog();
     const genre = String(req.query.genre || 'all').trim().toLowerCase();
     const artist = String(req.query.artist || '').trim();
@@ -4948,25 +4973,330 @@ async function startServer() {
     }
 
     const slice = filtered.slice(offset, offset + limit).map(serializeCatalogTrack);
+    let liveExtras: any[] = [];
+    const liveSupportsGenre = ['all', 'bollywood', 'hollywood', 'haryanvi', 'punjabi', 'south', 'sufi'].includes(genre);
+
+    // Seamless infinite federation into JioSaavn/SoundCloud/Audius when local offset runs out (1M+ catalog reach)
+    if ((slice.length < limit || offset >= filtered.length) && (liveSupportsGenre || artist || q)) {
+      const overflowOffset = Math.max(0, offset - filtered.length);
+      const livePage = Math.max(1, Math.floor(overflowOffset / 35) + 1);
+      const cacheKey = `catalog_live:${genre}:${artist.toLowerCase()}:${q}:${livePage}`;
+      let fetched = getCachedResult<any[]>(cacheKey);
+      if (!fetched) {
+        try {
+          fetched = await discoverLiveMusicCatalogPage({
+            genre,
+            artist: artist || undefined,
+            query: q || undefined,
+            page: livePage
+          });
+          if (fetched.length > 0) setCachedResult(cacheKey, fetched, 300_000);
+        } catch {
+          fetched = [];
+        }
+      }
+      if (Array.isArray(fetched) && fetched.length > 0) {
+        const seen = new Set(slice.map((s) => `${s.title.toLowerCase()}__${s.artist.toLowerCase()}`));
+        liveExtras = fetched.filter((t) => {
+          const k = `${String(t.title || '').toLowerCase()}__${String(t.artist || '').toLowerCase()}`;
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+      }
+    }
+
+    const combinedSlice = [...slice, ...liveExtras].slice(0, limit);
     res.json({
-      tracks: slice,
+      tracks: combinedSlice,
       totalTracks: cat.tracks.length,
-      filteredTotal: filtered.length,
-      hasMore: offset + slice.length < filtered.length,
+      filteredTotal: Math.max(filtered.length, offset + combinedSlice.length + (liveSupportsGenre ? 1000 : 0)),
+      hasMore: offset + slice.length < filtered.length || liveExtras.length > 0 || liveSupportsGenre,
       genreCounts: cat.genreCounts
     });
   });
 
-  // LIVE FULL-LENGTH MUSIC SEARCH (26,000+ local catalog + JioSaavn Full Songs + iTunes fallback)
+  interface CachedArtistProfile {
+    name: string;
+    trackCount: number;
+    primaryGenre: string;
+    cover: string;
+  }
+  let cachedMusifyArtists: CachedArtistProfile[] | null = null;
+  function getMusifyArtistsDirectory(): CachedArtistProfile[] {
+    if (cachedMusifyArtists) return cachedMusifyArtists;
+    const cat = loadExpandedMusicCatalog();
+    const map = new Map<string, { name: string; trackCount: number; genreFreq: Record<string, number>; cover: string }>();
+    for (const t of cat.showcase) {
+      const artists = splitMusifyArtistsList(t.artist);
+      for (const rawName of artists) {
+        if (isSpamKaraokeArtist(rawName)) continue;
+        const key = rawName.toLowerCase();
+        if (key.length < 2) continue;
+        let entry = map.get(key);
+        if (!entry) {
+          entry = {
+            name: rawName,
+            trackCount: 0,
+            genreFreq: {},
+            cover: t.cover && !t.cover.startsWith('data:') ? t.cover : ''
+          };
+          map.set(key, entry);
+        }
+        entry.trackCount += 1;
+        const g = (t.genre || 'bollywood').toLowerCase();
+        entry.genreFreq[g] = (entry.genreFreq[g] || 0) + 1;
+        if (!entry.cover && t.cover && !t.cover.startsWith('data:')) {
+          entry.cover = t.cover;
+        }
+      }
+    }
+    const list: CachedArtistProfile[] = Array.from(map.values())
+      .filter((e) => e.trackCount >= 2)
+      .sort((a, b) => b.trackCount - a.trackCount)
+      .slice(0, 600)
+      .map((e) => {
+        let topGenre = 'bollywood';
+        let topCount = -1;
+        for (const [g, count] of Object.entries(e.genreFreq)) {
+          if (count > topCount) {
+            topCount = count;
+            topGenre = g;
+          }
+        }
+        return {
+          name: e.name,
+          trackCount: e.trackCount,
+          primaryGenre: topGenre,
+          cover: e.cover || DEFAULT_AUDIO_COVER_DATA_URI
+        };
+      });
+    cachedMusifyArtists = list;
+    return list;
+  }
+
+  // NOVA MUSIFY ARTISTS DIRECTORY (Extracted from catalog + live search fallback for any singer worldwide)
+  app.get('/api/music/artists', async (req: Request, res: Response) => {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const genre = String(req.query.genre || 'all').trim().toLowerCase();
+    const limit = Math.min(120, Math.max(12, Math.floor(Number(req.query.limit || 60) || 60)));
+    let artists = getMusifyArtistsDirectory();
+    if (genre && genre !== 'all') {
+      artists = artists.filter((a) => {
+        if (genre === 'hollywood') return a.primaryGenre === 'hollywood' || a.primaryGenre === 'english';
+        return a.primaryGenre === genre;
+      });
+    }
+    if (q) {
+      artists = artists.filter((a) => a.name.toLowerCase().includes(q));
+      if (artists.length < 4 && q.length >= 2) {
+        try {
+          const [liveSongs, silentSongs] = await Promise.all([
+            searchJioSaavnDirectSongs(q, 18, 1),
+            searchSilentMusicCatalog(q, 12, { gl: genre === 'hollywood' ? 'US' : 'IN' })
+          ]);
+          const seenNames = new Set(artists.map((a) => a.name.toLowerCase()));
+          for (const s of [...silentSongs, ...liveSongs]) {
+            for (const nm of splitMusifyArtistsList(s.artist)) {
+              if (isSpamKaraokeArtist(nm)) continue;
+              const lk = nm.toLowerCase();
+              if (!lk.includes(q) || seenNames.has(lk)) continue;
+              seenNames.add(lk);
+              artists.push({
+                name: nm,
+                trackCount: 15,
+                primaryGenre: s.genre || 'bollywood',
+                cover: s.cover || DEFAULT_AUDIO_COVER_DATA_URI
+              });
+            }
+          }
+        } catch {}
+      }
+    }
+    res.json({ artists: artists.slice(0, limit), total: artists.length });
+  });
+
+  // NOVA MUSIFY PERSONALIZED FEED (Driven by selected favorite artists + live Bollywood/Hollywood charts)
+  app.get('/api/music/musify-feed', async (req: Request, res: Response) => {
+    const rawArtists = String(req.query.artists || '').trim();
+    const favoriteArtists = rawArtists
+      ? rawArtists.split(',').map((s) => s.trim()).filter(Boolean).slice(0, 25)
+      : [];
+    const likedIds = String(req.query.likedIds || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const genre = String(req.query.genre || 'all').trim().toLowerCase();
+    const limit = Math.min(120, Math.max(20, Math.floor(Number(req.query.limit || 72) || 72)));
+
+    const cat = loadExpandedMusicCatalog();
+    const genreFiltered = cat.showcase.filter((t) => {
+      if (!genre || genre === 'all') return true;
+      if (genre === 'hollywood') return t.genre === 'hollywood' || t.genre === 'english';
+      return t.genre === genre;
+    });
+
+    const candidatePool: ServerCatalogTrack[] = [];
+    const seenIds = new Set<string>();
+    const favLower = favoriteArtists.map((a) => a.toLowerCase());
+
+    if (favLower.length > 0) {
+      for (const t of genreFiltered) {
+        if (candidatePool.length >= 240) break;
+        const hay = `${t.artist} ${t.title}`.toLowerCase();
+        if (favLower.some((fa) => hay.includes(fa))) {
+          seenIds.add(t.id);
+          candidatePool.push(t);
+        }
+      }
+    }
+
+    for (const t of genreFiltered) {
+      if (candidatePool.length >= 340) break;
+      if (!seenIds.has(t.id)) {
+        seenIds.add(t.id);
+        candidatePool.push(t);
+      }
+    }
+
+    // Pull live Bollywood/Hollywood trending hits & top favorite artist hits silently
+    const liveExtras: any[] = [];
+    try {
+      const livePromises: Promise<any[]>[] = [];
+      if (favoriteArtists.length > 0 && candidatePool.filter((t) => favLower.some((fa) => t.artist.toLowerCase().includes(fa))).length < 16) {
+        livePromises.push(searchJioSaavnDirectSongs(favoriteArtists[0], 20, 1));
+        livePromises.push(
+          searchSilentMusicCatalog(favoriteArtists[0], 14, {
+            gl: genre === 'hollywood' ? 'US' : 'IN',
+            preferredGenre: genre === 'hollywood' ? 'hollywood' : undefined
+          })
+        );
+      }
+      if (genre === 'bollywood') {
+        livePromises.push(fetchJioSaavnTrendingSongs('hindi', 20));
+        livePromises.push(searchSilentMusicCatalog('Top Bollywood Songs 2026', 14, { gl: 'IN', preferredGenre: 'bollywood' }));
+      } else if (genre === 'hollywood') {
+        livePromises.push(fetchJioSaavnTrendingSongs('english', 20));
+        livePromises.push(searchSilentMusicCatalog('Top Global Pop Hits English', 16, { gl: 'US', preferredGenre: 'hollywood' }));
+      } else if (genre === 'all') {
+        livePromises.push(fetchJioSaavnTrendingSongs('hindi', 12));
+        livePromises.push(fetchJioSaavnTrendingSongs('english', 12));
+        livePromises.push(searchSilentMusicCatalog('Trending Hindi Songs', 10, { gl: 'IN', preferredGenre: 'bollywood' }));
+        livePromises.push(searchSilentMusicCatalog('Billboard Hot Hits English', 10, { gl: 'US', preferredGenre: 'hollywood' }));
+      }
+      const liveBuckets = await Promise.all(livePromises);
+      for (const b of liveBuckets) {
+        for (const item of b) {
+          if (genre === 'hollywood' && !isLikelyHollywoodTrack(item)) continue;
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            liveExtras.push(item);
+          }
+        }
+      }
+    } catch {}
+
+    const ranked = rankMusifyTracksByArtists(
+      [...liveExtras, ...candidatePool.map(serializeCatalogTrack)],
+      favoriteArtists,
+      likedIds
+    ).slice(0, limit);
+
+    const artistMixes = favoriteArtists.slice(0, 8).map((artistName) => {
+      const lower = artistName.toLowerCase();
+      const mixTracks = [...liveExtras, ...candidatePool.map(serializeCatalogTrack)]
+        .filter((t) => String(t.artist || '').toLowerCase().includes(lower))
+        .slice(0, 20);
+      return {
+        artist: artistName,
+        cover: mixTracks.find((t) => t.cover && !String(t.cover).startsWith('data:'))?.cover || DEFAULT_AUDIO_COVER_DATA_URI,
+        trackCount: mixTracks.length,
+        tracks: mixTracks
+      };
+    }).filter((m) => m.tracks.length > 0);
+
+    res.json({
+      tracks: ranked,
+      artistMixes,
+      totalCatalog: cat.tracks.length
+    });
+  });
+
+  // NOVA MUSIFY USER PROFILE & PLAYLISTS LIBRARY PERSISTENCE
+  app.get('/api/musify/profile', (req: Request, res: Response) => {
+    const uid = String(req.query.uid || '').trim();
+    if (!uid) {
+      res.status(400).json({ error: 'uid is required' });
+      return;
+    }
+    const profile = (db.musifyProfiles && db.musifyProfiles[uid]) || {
+      favoriteArtists: [],
+      likedTrackIds: [],
+      likedTracks: [],
+      playlists: [],
+      recentlyPlayed: [],
+      onboardingCompleted: false,
+      updatedAt: 0
+    };
+    res.json({ profile });
+  });
+
+  app.post('/api/musify/profile', (req: Request, res: Response) => {
+    const uid = String(req.body?.uid || '').trim();
+    if (!uid) {
+      res.status(400).json({ error: 'uid is required' });
+      return;
+    }
+    if (!db.musifyProfiles || Array.isArray(db.musifyProfiles)) {
+      db.musifyProfiles = {};
+    }
+    const prev = db.musifyProfiles[uid] || {
+      favoriteArtists: [],
+      likedTrackIds: [],
+      likedTracks: [],
+      playlists: [],
+      recentlyPlayed: [],
+      onboardingCompleted: false,
+      updatedAt: 0
+    };
+    const next = {
+      favoriteArtists: Array.isArray(req.body?.favoriteArtists)
+        ? req.body.favoriteArtists.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 40)
+        : prev.favoriteArtists,
+      likedTrackIds: Array.isArray(req.body?.likedTrackIds)
+        ? req.body.likedTrackIds.map((s: any) => String(s || '').trim()).filter(Boolean).slice(0, 500)
+        : prev.likedTrackIds,
+      likedTracks: Array.isArray(req.body?.likedTracks)
+        ? req.body.likedTracks.slice(0, 500)
+        : prev.likedTracks,
+      playlists: Array.isArray(req.body?.playlists)
+        ? req.body.playlists.slice(0, 40)
+        : prev.playlists,
+      recentlyPlayed: Array.isArray(req.body?.recentlyPlayed)
+        ? req.body.recentlyPlayed.slice(0, 50)
+        : prev.recentlyPlayed,
+      onboardingCompleted:
+        typeof req.body?.onboardingCompleted === 'boolean'
+          ? req.body.onboardingCompleted
+          : prev.onboardingCompleted,
+      updatedAt: Date.now()
+    };
+    db.musifyProfiles[uid] = next;
+    scheduleSaveDb(900);
+    res.json({ success: true, profile: next });
+  });
+
+  // LIVE FULL-LENGTH MUSIC SEARCH (Unlimited multi-page JioSaavn Bollywood+Hollywood + SoundCloud + Audius + iTunes US/IN)
   app.get('/api/music/search', async (req: Request, res: Response) => {
     const q = String(req.query.q || '').trim();
+    const page = Math.max(1, Math.floor(Number(req.query.page || 1) || 1));
     if (!q) {
-      res.json({ tracks: [] });
+      res.json({ tracks: [], hasMore: false });
       return;
     }
 
-    const cacheKey = `music:${q.toLowerCase()}`;
-    const cached = getCachedResult<{ tracks: any[] }>(cacheKey);
+    const cacheKey = `music:${q.toLowerCase()}:p${page}`;
+    const cached = getCachedResult<{ tracks: any[]; hasMore: boolean }>(cacheKey);
     if (cached) {
       res.json(cached);
       return;
@@ -4975,25 +5305,31 @@ async function startServer() {
     const seenKeys = new Set<string>();
     const tracks: any[] = [];
 
-    // 0. Instant matches from 26,000+ verified catalog
-    try {
-      const normQ = normalizeMusicSearchQuery(q);
-      const cat = loadExpandedMusicCatalog();
-      for (const t of cat.showcase) {
-        if (tracks.length >= 40) break;
-        if (matchesMusicSearchQuery(t, normQ)) {
-          const key = `${t.title.toLowerCase()}__${t.artist.toLowerCase()}`;
-          if (seenKeys.has(key)) continue;
-          seenKeys.add(key);
-          tracks.push(serializeCatalogTrack(t));
+    // 0. Instant matches from local verified catalog on page 1
+    if (page === 1) {
+      try {
+        const normQ = normalizeMusicSearchQuery(q);
+        const cat = loadExpandedMusicCatalog();
+        for (const t of cat.showcase) {
+          if (tracks.length >= 45) break;
+          if (matchesMusicSearchQuery(t, normQ)) {
+            const key = `${t.title.toLowerCase()}__${t.artist.toLowerCase()}`;
+            if (seenKeys.has(key)) continue;
+            seenKeys.add(key);
+            tracks.push(serializeCatalogTrack(t));
+          }
         }
-      }
-    } catch {}
+      } catch {}
+    }
 
-    // 1. Primary: Direct JioSaavn Web API (full-length 3-6 min songs, zero third-party rate limits)
+    // 1. Primary: Silent multi-catalog search + direct full-length songs (100M+ Bollywood & Hollywood reach)
     try {
-      const directSongs = await searchJioSaavnDirectSongs(q, 25);
-      for (const normalized of directSongs) {
+      const [silentSongs, pageSongs1, pageSongs2] = await Promise.all([
+        page === 1 ? searchSilentMusicCatalog(q, 20) : Promise.resolve([]),
+        searchJioSaavnDirectSongs(q, 35, page),
+        page === 1 ? searchJioSaavnDirectSongs(q, 30, 2) : Promise.resolve([])
+      ]);
+      for (const normalized of [...pageSongs1, ...silentSongs, ...pageSongs2]) {
         const key = `${normalized.title.toLowerCase()}__${normalized.artist.toLowerCase()}`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -5001,12 +5337,12 @@ async function startServer() {
       }
     } catch {}
 
-    // 2. Secondary full-song catalog via saavn.sumit.co mirror if direct returned < 6
-    if (tracks.length < 6) {
+    // 2. Secondary full-song catalog via saavn.sumit.co mirror if < 15 on page 1
+    if (page === 1 && tracks.length < 15) {
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 5000);
-        const saavnUrl = `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=25`;
+        const saavnUrl = `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(q)}&limit=30`;
         const apiRes = await fetch(saavnUrl, {
           signal: controller.signal,
           headers: {
@@ -5031,12 +5367,12 @@ async function startServer() {
       } catch {}
     }
 
-    // 3. Tertiary full-song backups: SoundCloud & Audius (>= 60s full tracks)
-    if (tracks.length < 5) {
+    // 3. Tertiary full-song backups: SoundCloud & Audius (>= 60s full Hollywood/Global tracks)
+    if (tracks.length < 12) {
       try {
         const [scList, audiusList] = await Promise.all([
-          searchSoundCloudFullTracks(q, 8),
-          searchAudiusFullTracks(q, 8)
+          searchSoundCloudFullTracks(q, 10),
+          searchAudiusFullTracks(q, 10)
         ]);
         for (const sc of scList) {
           const key = `${sc.title.toLowerCase()}__${sc.artist.toLowerCase()}`;
@@ -5055,7 +5391,7 @@ async function startServer() {
             totalDuration: dur,
             isFullSong: true,
             snippetStart: Math.min(25, Math.floor(dur * 0.2)),
-            snippetEnd: Math.min(dur, Math.min(25, Math.floor(dur * 0.2)) + 15)
+            snippetEnd: dur
           });
         }
         for (const au of audiusList) {
@@ -5075,22 +5411,25 @@ async function startServer() {
             totalDuration: dur,
             isFullSong: true,
             snippetStart: Math.min(25, Math.floor(dur * 0.2)),
-            snippetEnd: Math.min(dur, Math.min(25, Math.floor(dur * 0.2)) + 15)
+            snippetEnd: dur
           });
         }
       } catch {}
     }
 
-    // 4. Last-resort fallback: iTunes 30s catalog only if full-length sources returned < 3 matches
-    if (tracks.length < 3) {
+    // 4. Global fallback: iTunes US + IN catalog if full-length sources returned < 8 matches
+    if (tracks.length < 8) {
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 5000);
-        const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&country=IN&media=music&entity=song&limit=20`;
-        const apiRes = await fetch(url, { signal: controller.signal });
+        const [usRes, inRes] = await Promise.all([
+          fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&country=US&media=music&entity=song&limit=25`, { signal: controller.signal }).catch(() => null),
+          fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&country=IN&media=music&entity=song&limit=25`, { signal: controller.signal }).catch(() => null)
+        ]);
         clearTimeout(timeoutId);
 
-        if (apiRes.ok) {
+        for (const apiRes of [usRes, inRes]) {
+          if (!apiRes || !apiRes.ok) continue;
           const data: any = await apiRes.json();
           for (const item of (data.results || [])) {
             if (!item?.previewUrl || !item?.trackName) continue;
@@ -5124,10 +5463,11 @@ async function startServer() {
       } catch {}
     }
 
+    const payload = { tracks, hasMore: tracks.length >= 20 };
     if (tracks.length > 0) {
-      setCachedResult(cacheKey, { tracks }, 120000);
+      setCachedResult(cacheKey, payload, 120000);
     }
-    res.json({ tracks });
+    res.json(payload);
   });
 
   // STORIES ENDPOINTS
@@ -6908,13 +7248,18 @@ async function startServer() {
     };
 
     try {
-      const [mainSettled, shortsSettled, channelsSettled] = await Promise.allSettled([
+      const wantsMovieResults = /\b(movie|movies|film|films|full movie|classic|cinema|documentary|series|horror|comedy|action|drama)\b/i.test(q);
+      const [mainSettled, shortsSettled, channelsSettled, extraVideosSettled, classicMoviesSettled] = await Promise.allSettled([
         scrapeYouTubeSearchPage(q, 45),
         scrapeYouTubeSearchPage(`${q} #shorts`, 16),
-        shouldLog ? scrapeYouTubeSearchPage(q, 8, '&sp=EgIQAg%3D%3D') : Promise.resolve({ videos: [], channels: [] })
+        shouldLog ? scrapeYouTubeSearchPage(q, 8, '&sp=EgIQAg%3D%3D') : Promise.resolve({ videos: [], channels: [] }),
+        searchDailymotionPublicVideos(q, 6),
+        wantsMovieResults ? searchPublicDomainMovies(q, 3) : Promise.resolve([])
       ]);
       const mainRes = mainSettled.status === 'fulfilled' ? mainSettled.value : { videos: [], channels: [] };
       const channelsFilterRes = channelsSettled.status === 'fulfilled' ? channelsSettled.value : { videos: [], channels: [] };
+      const extraOpenVideos = extraVideosSettled.status === 'fulfilled' ? extraVideosSettled.value : [];
+      const classicMovies = classicMoviesSettled.status === 'fulfilled' ? classicMoviesSettled.value : [];
       const mainItems = mainRes.videos;
       const mergedChannelsMap = new Map<string, ReturnType<typeof parseYouTubeSearchChannelsHtml>[number]>();
       for (const ch of [...mainRes.channels, ...channelsFilterRes.channels]) {
@@ -6926,7 +7271,7 @@ async function startServer() {
       const channels = Array.from(mergedChannelsMap.values()).slice(0, 8);
       const extraShortsItems = shortsSettled.status === 'fulfilled' ? shortsSettled.value.videos : [];
 
-      if (mainItems.length > 0 || extraShortsItems.length > 0 || channels.length > 0) {
+      if (mainItems.length > 0 || extraShortsItems.length > 0 || channels.length > 0 || extraOpenVideos.length > 0 || classicMovies.length > 0) {
         const videos = mainItems.filter((item) => !item.isShort);
         const rawShorts = [
           ...mainItems.filter((item) => item.isShort),
@@ -6940,7 +7285,36 @@ async function startServer() {
           dedupedShorts.push(s);
           if (dedupedShorts.length >= 12) break;
         }
-        const finalVideos = [...videos];
+        const reservedExternal = Math.min(classicMovies.length, 3) + Math.min(extraOpenVideos.length, 4);
+        const finalVideos: any[] = [...videos.slice(0, Math.max(12, 20 - reservedExternal))];
+        const seenVideoTitles = new Set(finalVideos.map((v) => String(v.title || '').toLowerCase().trim()));
+        // Seamlessly blend family-safe public-domain full films & open-video entries under neutral IDs
+        let blendedMovies = 0;
+        for (const mv of classicMovies) {
+          const titleKey = String(mv.title || '').toLowerCase().trim();
+          if (!mv.videoId || seenVideoTitles.has(titleKey)) continue;
+          seenVideoTitles.add(titleKey);
+          finalVideos.push(mv);
+          blendedMovies++;
+          if (blendedMovies >= 3) break;
+        }
+        let blendedCount = 0;
+        for (const ev of extraOpenVideos) {
+          const titleKey = String(ev.title || '').toLowerCase().trim();
+          if (!ev.videoId || seenVideoTitles.has(titleKey)) continue;
+          seenVideoTitles.add(titleKey);
+          finalVideos.push(ev);
+          blendedCount++;
+          if (blendedCount >= 4) break;
+        }
+        // Fill remaining slots up to 20 from primary results if fewer open-video items matched
+        for (const v of videos.slice(12)) {
+          if (finalVideos.length >= 20) break;
+          const titleKey = String(v.title || '').toLowerCase().trim();
+          if (!v.videoId || seenVideoTitles.has(titleKey)) continue;
+          seenVideoTitles.add(titleKey);
+          finalVideos.push(v);
+        }
         if (!shouldLog && finalVideos.length < 6) {
           for (const fb of FALLBACK_YOUTUBE_CATALOG) {
             if (!finalVideos.some((v) => v.videoId === fb.videoId)) {
@@ -6955,9 +7329,9 @@ async function startServer() {
         const finalShorts = dedupedShorts.length > 0 ? dedupedShorts : FALLBACK_SHORTS_CATALOG;
         const payload = {
           success: true,
-          source: 'youtube_live',
+          source: 'nova_live',
           channels,
-          videos: finalVideos.slice(0, 18),
+          videos: finalVideos.slice(0, 20),
           shorts: finalShorts
         };
         setCachedResult(cacheKey, payload, 90000);
@@ -6965,7 +7339,7 @@ async function startServer() {
         return;
       }
     } catch (err: any) {
-      console.warn('[NOVA YouTube Search] Live scrape fallback:', err?.message || err);
+      console.warn('[NOVA Watch Search] Live feed fallback:', err?.message || err);
     }
 
     const qLower = q.toLowerCase();
@@ -7274,6 +7648,22 @@ async function startServer() {
       } catch {}
     }
 
+    // Enrich recommendations with public open-video variety & classic full films seamlessly
+    try {
+      const dmRecKey = `dm_rec:${(interestQuery || 'trending movies trailer').toLowerCase()}`;
+      const iaRecKey = `ia_rec:classics`;
+      let dmItems = getCachedResult<any[]>(dmRecKey);
+      let iaItems = getCachedResult<any[]>(iaRecKey);
+      const [dmFetched, iaFetched] = await Promise.all([
+        dmItems ? Promise.resolve(dmItems) : searchDailymotionPublicVideos(interestQuery || 'official movie trailer hd', 5),
+        iaItems ? Promise.resolve(iaItems) : searchPublicDomainMovies('', 3)
+      ]);
+      if (!dmItems && dmFetched.length > 0) setCachedResult(dmRecKey, dmFetched, 180000);
+      if (!iaItems && iaFetched.length > 0) setCachedResult(iaRecKey, iaFetched, 300000);
+      if (Array.isArray(dmFetched) && dmFetched.length > 0) liveVideos.push(...dmFetched);
+      if (Array.isArray(iaFetched) && iaFetched.length > 0) liveVideos.push(...iaFetched);
+    } catch {}
+
     const dedupeById = <T extends { videoId: string }>(arr: T[]) => {
       const seen = new Set<string>();
       const out: T[] = [];
@@ -7301,7 +7691,7 @@ async function startServer() {
       success: true,
       personalizedTopic: rankedVideos.topInterestTopic || rankedShorts.topInterestTopic || null,
       historyCount: userHistory.length,
-      videos: rankedVideos.ranked.slice(0, 18),
+      videos: rankedVideos.ranked.slice(0, 20),
       shorts: rankedShorts.ranked.slice(0, 14),
     });
   });
@@ -7381,7 +7771,7 @@ async function startServer() {
         const st = fs.statSync(full);
         mp4Entries.push({ name, sizeBytes: st.size, mtimeMs: st.mtimeMs });
       }
-      const toRemove = selectWatchCacheFilesToPrune(mp4Entries, 120 * 1024 * 1024, 5);
+      const toRemove = selectWatchCacheFilesToPrune(mp4Entries, 512 * 1024 * 1024, 10);
       for (const name of toRemove) {
         const videoIdKey = name.replace(/\.mp4$/, '');
         try { fs.unlinkSync(path.join(WATCH_CACHE_DIR, name)); } catch {}
@@ -7414,13 +7804,17 @@ async function startServer() {
     }
   }
 
+  const youtubeDirectStreamSizeCache = new Map<string, { size: number; expiresAt: number }>();
+
   async function resolveYouTubeDirectStreamUrl(
     videoId: string,
     externalSignal?: AbortSignal,
-    quality: WatchDownloadQuality = '720p'
+    quality: WatchDownloadQuality = '720p',
+    opts?: { preferProgressive?: boolean }
   ): Promise<YouTubeDirectStreamInfo | null> {
     const safeQuality = normalizeWatchDownloadQuality(quality, '720p');
-    const streamCacheKey = buildWatchCacheKey(videoId, safeQuality);
+    const preferProg = Boolean(opts?.preferProgressive);
+    const streamCacheKey = `${buildWatchCacheKey(videoId, safeQuality)}${preferProg ? '_prog' : ''}`;
     const cached = youtubeDirectStreamCache.get(streamCacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.info;
@@ -7431,6 +7825,16 @@ async function startServer() {
       {
         ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user) gzip',
         client: { clientName: 'ANDROID_VR', clientVersion: '1.60.19', hl: 'en', gl: 'US' }
+      },
+      {
+        ua: 'com.google.android.youtube/19.45.36 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004) gzip',
+        client: {
+          clientName: 'ANDROID',
+          clientVersion: '19.45.36',
+          androidSdkVersion: 34,
+          hl: 'en',
+          gl: 'US'
+        }
       },
       {
         ua: 'com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user) gzip',
@@ -7447,10 +7851,6 @@ async function startServer() {
         }
       },
       {
-        ua: 'com.google.android.apps.youtube.vr.oculus/1.57.29 (Linux; U; Android 12L; eureka-user) gzip',
-        client: { clientName: 'ANDROID_VR', clientVersion: '1.57.29', hl: 'en', gl: 'US' }
-      },
-      {
         ua: 'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
         client: {
           clientName: 'IOS',
@@ -7464,82 +7864,150 @@ async function startServer() {
         }
       },
       {
-        ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+        ua: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/5.0 Chrome/94.0.4606.31 TV Safari/537.36',
         client: {
-          clientName: 'IOS',
-          clientVersion: '20.10.4',
-          deviceMake: 'Apple',
-          deviceModel: 'iPhone16,2',
-          osName: 'iPhone',
-          osVersion: '18.3.2.22D82',
+          clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+          clientVersion: '2.0',
           hl: 'en',
           gl: 'US'
         }
       }
     ];
 
-    for (const c of clients) {
-      if (externalSignal?.aborted) return null;
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 2600);
-      const onExtAbort = () => ctrl.abort();
-      externalSignal?.addEventListener('abort', onExtAbort, { once: true });
-      try {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'User-Agent': c.ua
-        };
-        if (ytCookie) headers['Cookie'] = ytCookie;
+    if (externalSignal?.aborted) return null;
 
-        const playerRes = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST',
-          signal: ctrl.signal,
-          headers,
-          body: JSON.stringify({
-            videoId,
-            context: { client: c.client }
-          })
-        });
-        if (!playerRes.ok) continue;
-        const data: any = await playerRes.json();
+    const targetHeight = getWatchQualityHeight(safeQuality);
+    const raceCtrl = new AbortController();
+    const onExtAbort = () => raceCtrl.abort();
+    externalSignal?.addEventListener('abort', onExtAbort, { once: true });
 
-        const selected = selectYouTubeVideoFormatForQuality({
-          formats: data?.streamingData?.formats,
-          adaptiveFormats: data?.streamingData?.adaptiveFormats,
-          quality: safeQuality
-        });
-
-        if (selected?.url) {
-          const durationSeconds =
-            Math.round(Number(data?.videoDetails?.lengthSeconds || 0)) ||
-            Math.round(Number(selected.approxDurationMs || 0) / 1000);
-          const resolvedQuality = normalizeWatchDownloadQuality(
-            selected.actualHeight ? `${selected.actualHeight}p` : safeQuality,
-            safeQuality
-          );
-          const info: YouTubeDirectStreamInfo = {
-            url: selected.url,
-            ...(selected.audioUrl ? { audioUrl: selected.audioUrl } : {}),
-            durationSeconds,
-            resolvedQuality
-          };
-          youtubeDirectStreamCache.set(streamCacheKey, {
-            info,
-            expiresAt: Date.now() + 15 * 60 * 1000
-          });
-          return info;
-        }
-      } catch {
-        // Try next client
-      } finally {
-        clearTimeout(timer);
-        externalSignal?.removeEventListener('abort', onExtAbort);
+    const scoreCandidate = (cand: YouTubeDirectStreamInfo): number => {
+      const h = getWatchQualityHeight(cand.resolvedQuality || safeQuality);
+      // Rank resolution accuracy FIRST; use muxed (!cand.audioUrl) only as tie-breaker unless preferProg is set
+      let s = 0;
+      if (h === targetHeight) {
+        s += 5000;
+      } else if (h < targetHeight) {
+        s += 2000 - (targetHeight - h) * 5;
+      } else {
+        s += 1000 - (h - targetHeight) * 5;
       }
+      if (!cand.audioUrl) {
+        s += preferProg ? 6000 : 50;
+      }
+      return s;
+    };
+
+    try {
+      const results = await new Promise<YouTubeDirectStreamInfo | null>((resolve) => {
+        let pending = clients.length;
+        let bestSoFar: YouTubeDirectStreamInfo | null = null;
+        let done = false;
+        let settleGraceTimer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = (val: YouTubeDirectStreamInfo | null) => {
+          if (done) return;
+          done = true;
+          if (settleGraceTimer) clearTimeout(settleGraceTimer);
+          raceCtrl.abort();
+          resolve(val);
+        };
+
+        const hardTimeout = setTimeout(() => finish(bestSoFar), 3000);
+
+        clients.forEach(async (c) => {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 2600);
+          const onRaceAbort = () => ctrl.abort();
+          raceCtrl.signal.addEventListener('abort', onRaceAbort, { once: true });
+          try {
+            const headers: Record<string, string> = {
+              'Content-Type': 'application/json',
+              'User-Agent': c.ua
+            };
+            if (ytCookie) headers['Cookie'] = ytCookie;
+
+            const playerRes = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+              method: 'POST',
+              signal: ctrl.signal,
+              headers,
+              body: JSON.stringify({
+                videoId,
+                context: {
+                  client: c.client,
+                  ...(c.client.clientName === 'TVHTML5_SIMPLY_EMBEDDED_PLAYER'
+                    ? { thirdParty: { embedUrl: 'https://www.youtube.com/' } }
+                    : {})
+                }
+              })
+            });
+            if (!playerRes.ok) return;
+            const data: any = await playerRes.json();
+            const selected = selectYouTubeVideoFormatForQuality({
+              formats: data?.streamingData?.formats,
+              adaptiveFormats: data?.streamingData?.adaptiveFormats,
+              quality: safeQuality,
+              preferProgressive: preferProg
+            });
+            if (!selected?.url) return;
+
+            const durationSeconds =
+              Math.round(Number(data?.videoDetails?.lengthSeconds || 0)) ||
+              Math.round(Number(selected.approxDurationMs || 0) / 1000);
+            const resolvedQuality = normalizeWatchDownloadQuality(
+              selected.actualHeight ? `${selected.actualHeight}p` : safeQuality,
+              safeQuality
+            );
+            const info: YouTubeDirectStreamInfo = {
+              url: selected.url,
+              ...(selected.audioUrl ? { audioUrl: selected.audioUrl } : {}),
+              durationSeconds,
+              resolvedQuality
+            };
+
+            if (!bestSoFar || scoreCandidate(info) > scoreCandidate(bestSoFar)) {
+              bestSoFar = info;
+            }
+            const gotExactMuxed = !info.audioUrl && (preferProg || resolvedQuality === safeQuality);
+            if (gotExactMuxed) {
+              clearTimeout(hardTimeout);
+              finish(info);
+              return;
+            }
+            if (!settleGraceTimer) {
+              settleGraceTimer = setTimeout(() => {
+                clearTimeout(hardTimeout);
+                finish(bestSoFar);
+              }, 350);
+            }
+          } catch {
+            // ignore failing client
+          } finally {
+            clearTimeout(t);
+            raceCtrl.signal.removeEventListener('abort', onRaceAbort);
+            pending -= 1;
+            if (pending <= 0) {
+              clearTimeout(hardTimeout);
+              finish(bestSoFar);
+            }
+          }
+        });
+      });
+
+      if (results?.url) {
+        youtubeDirectStreamCache.set(streamCacheKey, {
+          info: results,
+          expiresAt: Date.now() + 15 * 60 * 1000
+        });
+        return results;
+      }
+    } finally {
+      externalSignal?.removeEventListener('abort', onExtAbort);
     }
 
     youtubeDirectStreamCache.set(streamCacheKey, {
       info: null,
-      expiresAt: Date.now() + 60 * 1000
+      expiresAt: Date.now() + 45 * 1000
     });
     return null;
   }
@@ -7753,18 +8221,151 @@ async function startServer() {
     if (externalSignal?.aborted) return false;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 240000);
-    let stallTimer: ReturnType<typeof setTimeout> | null = null;
-    const resetStallTimer = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => ctrl.abort(), 35000);
-    };
     const onExtAbort = () => ctrl.abort();
     externalSignal?.addEventListener('abort', onExtAbort, { once: true });
+
+    const baseHeaders: Record<string, string> = { 'User-Agent': 'Mozilla/5.0', ...(extraHeaders || {}) };
+
     try {
+      // Fast parallel Range download (5x-10x faster on googlevideo.com CDN because single streams get throttled)
+      let probedTotal = 0;
+      let supportsRange = false;
+      try {
+        const probeCtrl = new AbortController();
+        const probeTimer = setTimeout(() => probeCtrl.abort(), 5000);
+        const onCtrlAbort = () => probeCtrl.abort();
+        ctrl.signal.addEventListener('abort', onCtrlAbort, { once: true });
+        try {
+          const probeRes = await fetch(streamUrl, {
+            signal: probeCtrl.signal,
+            headers: { ...baseHeaders, Range: 'bytes=0-1' }
+          });
+          const ctProbe = String(probeRes.headers.get('content-type') || '').toLowerCase();
+          if (
+            probeRes.status === 206 &&
+            !ctProbe.includes('text/html') &&
+            !ctProbe.includes('application/json')
+          ) {
+            const cr = String(probeRes.headers.get('content-range') || '');
+            const m = cr.match(/\/(\d+)\s*$/);
+            if (m?.[1]) {
+              probedTotal = Number(m[1]) || 0;
+              supportsRange = probedTotal > 16384;
+            }
+          }
+          try { await probeRes.body?.cancel(); } catch {}
+        } finally {
+          clearTimeout(probeTimer);
+          ctrl.signal.removeEventListener('abort', onCtrlAbort);
+        }
+      } catch {}
+
+      if (supportsRange && probedTotal > 16384 && !ctrl.signal.aborted) {
+        const CHUNK_SIZE = 2 * 1024 * 1024;
+        const ranges: Array<{ start: number; end: number }> = [];
+        for (let off = 0; off < probedTotal; off += CHUNK_SIZE) {
+          ranges.push({ start: off, end: Math.min(probedTotal - 1, off + CHUNK_SIZE - 1) });
+        }
+
+        const fh = await fs.promises.open(targetPath, 'w');
+        let writtenTotal = 0;
+        let lastReportedPct = 55;
+        let headerOk = false;
+        let rangeFailed = false;
+        let nextIdx = 0;
+
+        try {
+          const workerCount = Math.min(8, ranges.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (!ctrl.signal.aborted && !rangeFailed) {
+                const idx = nextIdx++;
+                if (idx >= ranges.length) break;
+                const { start, end } = ranges[idx];
+                let chunkBuf: Buffer | null = null;
+
+                for (let retry = 0; retry < 3; retry++) {
+                  if (ctrl.signal.aborted || rangeFailed) break;
+                  const cCtrl = new AbortController();
+                  const cTimer = setTimeout(() => cCtrl.abort(), 25000);
+                  const onMainAbort = () => cCtrl.abort();
+                  ctrl.signal.addEventListener('abort', onMainAbort, { once: true });
+                  try {
+                    const cRes = await fetch(streamUrl, {
+                      signal: cCtrl.signal,
+                      headers: { ...baseHeaders, Range: `bytes=${start}-${end}` }
+                    });
+                    if (!cRes.ok && cRes.status !== 206) {
+                      if (retry === 2) break;
+                      await sleepWithAbort(350 * (retry + 1), ctrl.signal);
+                      continue;
+                    }
+                    const ab = await cRes.arrayBuffer();
+                    const expectedLen = end - start + 1;
+                    if (ab.byteLength <= 0 || (ab.byteLength < expectedLen && end < probedTotal - 1)) {
+                      if (retry === 2) break;
+                      await sleepWithAbort(350 * (retry + 1), ctrl.signal);
+                      continue;
+                    }
+                    chunkBuf = Buffer.from(ab);
+                    break;
+                  } catch {
+                    if (retry === 2) break;
+                    await sleepWithAbort(350 * (retry + 1), ctrl.signal);
+                  } finally {
+                    clearTimeout(cTimer);
+                    ctrl.signal.removeEventListener('abort', onMainAbort);
+                  }
+                }
+
+                if (!chunkBuf) {
+                  rangeFailed = true;
+                  return;
+                }
+
+                if (start === 0) {
+                  const headStr = chunkBuf.subarray(0, 64).toString('ascii');
+                  if (headStr.includes('ftyp') || headStr.includes('moov') || headStr.includes('mdat')) {
+                    headerOk = true;
+                  } else {
+                    rangeFailed = true;
+                    return;
+                  }
+                }
+
+                await fh.write(chunkBuf, 0, chunkBuf.byteLength, start);
+                writtenTotal += chunkBuf.byteLength;
+                if (onProgress) {
+                  const pct = Math.min(96, Math.max(56, 56 + Math.round((writtenTotal / probedTotal) * 40)));
+                  if (pct > lastReportedPct) {
+                    lastReportedPct = pct;
+                    onProgress(pct);
+                  }
+                }
+              }
+            })
+          );
+        } finally {
+          await fh.close().catch(() => {});
+        }
+
+        if (!ctrl.signal.aborted && !rangeFailed && headerOk && writtenTotal >= probedTotal * 0.98) {
+          return true;
+        }
+        try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch {}
+        if (ctrl.signal.aborted) return false;
+      }
+
+      // Single-stream fallback (small audio tracks or non-Range origins)
+      let stallTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetStallTimer = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => ctrl.abort(), 35000);
+      };
       resetStallTimer();
       const mediaRes = await fetch(streamUrl, {
         signal: ctrl.signal,
-        headers: { 'User-Agent': 'Mozilla/5.0', ...(extraHeaders || {}) }
+        headers: baseHeaders
       });
       const ct = String(mediaRes.headers.get('content-type') || '').toLowerCase();
       if (
@@ -7774,6 +8375,7 @@ async function startServer() {
         ct.includes('text/plain') ||
         ct.includes('application/json')
       ) {
+        if (stallTimer) clearTimeout(stallTimer);
         return false;
       }
       const totalExpected = Number(mediaRes.headers.get('content-length') || 0);
@@ -7820,7 +8422,6 @@ async function startServer() {
       return false;
     } finally {
       clearTimeout(timer);
-      if (stallTimer) clearTimeout(stallTimer);
       externalSignal?.removeEventListener('abort', onExtAbort);
     }
   }
@@ -7829,7 +8430,8 @@ async function startServer() {
     req: Request,
     res: Response,
     streamUrl: string,
-    durationSeconds: number
+    durationSeconds: number,
+    quality?: WatchDownloadQuality
   ): Promise<boolean> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 30000);
@@ -7839,9 +8441,32 @@ async function startServer() {
       const upstreamHeaders: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0'
       };
-      if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
-        upstreamHeaders['Range'] = req.headers.range.trim();
+      const reqRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      const cachedSizeEntry = youtubeDirectStreamSizeCache.get(streamUrl);
+      const knownTotal = cachedSizeEntry && cachedSizeEntry.expiresAt > Date.now() ? cachedSizeEntry.size : 0;
+
+      if (knownTotal > 0) {
+        const parsed = computeBoundedByteRange(reqRange || 'bytes=0-', knownTotal, 2621440);
+        if (parsed.hasRange && parsed.unsatisfiable) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${knownTotal}`);
+          res.end();
+          return true;
+        }
+        upstreamHeaders['Range'] = `bytes=${parsed.start}-${parsed.end}`;
+      } else if (reqRange) {
+        const m = reqRange.match(/^bytes=(\d+)-(\d*)$/i);
+        if (m) {
+          const s = Math.max(0, parseInt(m[1], 10) || 0);
+          const e = m[2] ? Math.min(s + 2621440 - 1, Math.max(s, parseInt(m[2], 10))) : s + 2621440 - 1;
+          upstreamHeaders['Range'] = `bytes=${s}-${e}`;
+        } else {
+          upstreamHeaders['Range'] = 'bytes=0-2621439';
+        }
+      } else {
+        upstreamHeaders['Range'] = 'bytes=0-2621439';
       }
+
       const upstream = await fetch(streamUrl, {
         signal: ctrl.signal,
         headers: upstreamHeaders
@@ -7850,21 +8475,35 @@ async function startServer() {
         return false;
       }
       clearTimeout(timer);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) {
+        const tm = contentRange.match(/\/(\d+)\s*$/);
+        if (tm?.[1]) {
+          const parsedSize = Number(tm[1]) || 0;
+          if (parsedSize > 0) {
+            youtubeDirectStreamSizeCache.set(streamUrl, {
+              size: parsedSize,
+              expiresAt: Date.now() + 15 * 60 * 1000
+            });
+          }
+        }
+      }
+
       res.status(upstream.status);
       res.setHeader('Content-Type', upstream.headers.get('content-type') || 'video/mp4');
       res.setHeader('Accept-Ranges', 'bytes');
       const contentLen = upstream.headers.get('content-length');
       if (contentLen) res.setHeader('Content-Length', contentLen);
-      const contentRange = upstream.headers.get('content-range');
       if (contentRange) res.setHeader('Content-Range', contentRange);
       res.setHeader('Cache-Control', 'public, max-age=1800');
       res.setHeader('Content-Disposition', 'inline');
       res.setHeader('X-Nova-Download-Source', 'youtube-direct');
+      if (quality) res.setHeader('X-Nova-Video-Quality', quality);
       res.setHeader('X-Nova-Offline-Pack-Version', String(WATCH_OFFLINE_PACK_VERSION));
       res.setHeader('X-Nova-Audio-Duration', String(Math.round(durationSeconds || 0)));
       res.setHeader(
         'Access-Control-Expose-Headers',
-        'X-Nova-Download-Source, X-Nova-Offline-Pack-Version, X-Nova-Audio-Duration, Content-Disposition, Content-Length, Content-Range'
+        'X-Nova-Download-Source, X-Nova-Video-Quality, X-Nova-Offline-Pack-Version, X-Nova-Audio-Duration, Content-Disposition, Content-Length, Content-Range'
       );
 
       if (!upstream.body) {
@@ -8165,12 +8804,18 @@ async function startServer() {
 
     const job = startOrJoinWatchPrepareJob({ ...params, quality: requestedQuality, detachedPoller: false });
     let detached = false;
+    let disconnectAbortTimer: ReturnType<typeof setTimeout> | null = null;
     const onSubscriberAbort = () => {
       if (detached) return;
       detached = true;
       job.subscribers = Math.max(0, job.subscribers - 1);
       if (job.subscribers === 0 && !job.detachedPoller) {
-        job.controller.abort();
+        // Brief grace window so browser Range probes / reconnects reuse the in-flight prepare job
+        disconnectAbortTimer = setTimeout(() => {
+          if (job.subscribers <= 0 && !job.detachedPoller && !job.controller.signal.aborted) {
+            try { job.controller.abort(); } catch {}
+          }
+        }, 6000);
       }
     };
     signal?.addEventListener('abort', onSubscriberAbort, { once: true });
@@ -8200,6 +8845,7 @@ async function startServer() {
 
       return await (abortPromise ? Promise.race([job.promise, abortPromise]) : job.promise);
     } finally {
+      if (disconnectAbortTimer) clearTimeout(disconnectAbortTimer);
       signal?.removeEventListener('abort', onSubscriberAbort);
       if (!detached) {
         detached = true;
@@ -8281,7 +8927,9 @@ async function startServer() {
     const channel = String(req.query.channel || 'NOVA Watch').trim().slice(0, 80);
     const isShort = String(req.query.isShort || '') === '1' || String(req.query.isShort || '') === 'true';
     const thumbUrl = String(req.query.thumb || '').trim();
-    const streamQuality = normalizeWatchDownloadQuality(req.query.quality, '360p');
+    const streamQuality = normalizeWatchDownloadQuality(req.query.quality, '720p');
+    const startSec = Math.max(0, Math.floor(Number(req.query.start || 0) || 0));
+    const fastOnly = String(req.query.fast || '') === '1';
 
     const reqAbort = new AbortController();
     const onReqClose = () => {
@@ -8290,11 +8938,8 @@ async function startServer() {
     req.on('close', onReqClose);
 
     try {
-      // Fast path 1: already cached authentic direct MP4 on disk -> serve with Range support
-      const cached =
-        getCachedWatchMp4Info(videoId, streamQuality) ||
-        getCachedWatchMp4Info(videoId, '720p') ||
-        getCachedWatchMp4Info(videoId, '360p');
+      // Fast path 1: already cached authentic direct MP4 at the EXACT requested quality -> serve with Range support
+      const cached = startSec === 0 ? getCachedWatchMp4Info(videoId, streamQuality) : null;
       if (cached) {
         const resolved = await ensureWatchOfflineVideoFile({
           videoId,
@@ -8316,14 +8961,120 @@ async function startServer() {
         return;
       }
 
-      // Fast path 2: live YouTube CDN direct stream -> Range pass-through in <300ms
-      const directInfo = await resolveYouTubeDirectStreamUrl(videoId, reqAbort.signal, '360p');
-      if (directInfo?.url && !directInfo.audioUrl) {
-        const proxied = await proxyYouTubeDirectStreamRange(req, res, directInfo.url, directInfo.durationSeconds);
+      // Fast path 2: resolve the EXACT requested quality (never silently force 360p progressive for 480p/720p/1080p)
+      const directInfo = await resolveYouTubeDirectStreamUrl(videoId, reqAbort.signal, streamQuality);
+      if (!directInfo?.url && fastOnly) {
+        res.status(422).json({
+          error: 'Direct server stream unavailable right now; switching to instant shielded player.',
+          fallback: 'shielded'
+        });
+        return;
+      }
+      if (directInfo?.url && !directInfo.audioUrl && startSec === 0) {
+        const proxied = await proxyYouTubeDirectStreamRange(
+          req,
+          res,
+          directInfo.url,
+          directInfo.durationSeconds,
+          directInfo.resolvedQuality || streamQuality
+        );
         if (proxied) return;
       }
 
-      // Fast path 3: download/mux authentic YouTube video+audio and stream
+      // Fast path 2b: for adaptive HD streams (> 5 min) or explicit timestamp seek (?start=),
+      // stream live fragmented MP4 via ffmpeg in <1s without waiting to buffer the whole file first
+      const reqRangeHeader = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      const isShortProbeRange = reqRangeHeader === 'bytes=0-1';
+      if (
+        directInfo?.url &&
+        directInfo.audioUrl &&
+        !isShortProbeRange &&
+        ((directInfo.durationSeconds || 0) > 300 || startSec > 0)
+      ) {
+        const resolvedQ = directInfo.resolvedQuality || streamQuality;
+        const ffArgs: string[] = [
+          '-v', 'error',
+          '-analyzeduration', '500000',
+          '-probesize', '500000',
+          '-reconnect', '1',
+          '-reconnect_streamed', '1',
+          '-reconnect_delay_max', '2',
+          ...(startSec > 0 ? ['-ss', String(startSec)] : []),
+          '-i', directInfo.url,
+          '-analyzeduration', '500000',
+          '-probesize', '500000',
+          '-reconnect', '1',
+          '-reconnect_streamed', '1',
+          '-reconnect_delay_max', '2',
+          ...(startSec > 0 ? ['-ss', String(startSec)] : []),
+          '-i', directInfo.audioUrl,
+          '-c:v', 'copy',
+          '-c:a', 'copy',
+          '-f', 'mp4',
+          '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+          'pipe:1'
+        ];
+
+        const ffProc = spawn('ffmpeg', ffArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+        let headersSent = false;
+        const cleanupProc = () => {
+          try { ffProc.kill('SIGKILL'); } catch {}
+        };
+        const onAbort = () => cleanupProc();
+        reqAbort.signal.addEventListener('abort', onAbort, { once: true });
+
+        await new Promise<void>((resolve, reject) => {
+          let stderrTail = '';
+          ffProc.stderr.on('data', (d: Buffer) => {
+            stderrTail = (stderrTail + d.toString()).slice(-400);
+          });
+          ffProc.stdout.on('data', (chunk: Buffer) => {
+            if (!headersSent) {
+              headersSent = true;
+              res.status(200);
+              res.setHeader('Content-Type', 'video/mp4');
+              res.setHeader('Accept-Ranges', 'none');
+              res.setHeader('Cache-Control', 'no-store');
+              res.setHeader('Content-Disposition', 'inline');
+              res.setHeader('X-Nova-Download-Source', 'youtube-direct');
+              res.setHeader('X-Nova-Stream-Mode', 'live-frag');
+              res.setHeader('X-Nova-Video-Quality', resolvedQ);
+              res.setHeader('X-Nova-Audio-Duration', String(Math.round(directInfo.durationSeconds || 0)));
+              res.setHeader(
+                'Access-Control-Expose-Headers',
+                'X-Nova-Download-Source, X-Nova-Stream-Mode, X-Nova-Video-Quality, X-Nova-Audio-Duration'
+              );
+            }
+            if (!res.destroyed && !res.writableEnded) {
+              const ok = res.write(chunk);
+              if (!ok) {
+                ffProc.stdout.pause();
+                res.once('drain', () => ffProc.stdout.resume());
+              }
+            }
+          });
+          ffProc.on('error', (err) => {
+            reqAbort.signal.removeEventListener('abort', onAbort);
+            if (!headersSent) reject(err);
+            else {
+              if (!res.writableEnded) res.end();
+              resolve();
+            }
+          });
+          ffProc.on('close', (code) => {
+            reqAbort.signal.removeEventListener('abort', onAbort);
+            if (!headersSent && !reqAbort.signal.aborted) {
+              reject(new Error(stderrTail || `ffmpeg exited (${code})`));
+            } else {
+              if (!res.writableEnded) res.end();
+              resolve();
+            }
+          });
+        });
+        return;
+      }
+
+      // Fast path 3: parallel download + mux authentic YouTube video+audio at exact quality (<= 25 min videos)
       const { filePath, source, quality, packVersion, durationSeconds } = await ensureWatchOfflineVideoFile({
         videoId,
         title,
@@ -9701,7 +10452,7 @@ async function startServer() {
       ).slice(0, 6);
     }
 
-    const results = rankAndMergeWebResults({
+    let results = rankAndMergeWebResults({
       query: q,
       officialSites,
       diverseWebSites,
@@ -9709,6 +10460,56 @@ async function startServer() {
       maxTotal: 14,
       maxReference: siteScope ? 0 : 2
     });
+
+    // If live web scrapes returned sparse results (< 5), silently enrich with Google Search grounding (no sign-in needed)
+    if (results.length < 5) {
+      const aiClient = getGeminiClient();
+      if (aiClient) {
+        try {
+          const gInteraction = await aiClient.interactions.create({
+            model: 'gemini-helium',
+            input: `Find authoritative, official, live web pages relevant to: ${q}. Reply briefly with 2 sentences.`,
+            tools: [{ type: 'google_search' }],
+            generation_config: { thinking_level: 'minimal' },
+            store: false
+          });
+          const seenUrls = new Set(results.map((r) => r.url.toLowerCase()));
+          for (const step of gInteraction.steps ?? []) {
+            if (step.type === 'model_output') {
+              for (const block of step.content ?? []) {
+                if (block.type === 'text') {
+                  for (const ann of block.annotations ?? []) {
+                    if (ann.type === 'url_citation' && ann.url && isPublicWebUrl(ann.url)) {
+                      const lower = ann.url.toLowerCase();
+                      if (seenUrls.has(lower)) continue;
+                      seenUrls.add(lower);
+                      const host = extractHostnameLabel(ann.url);
+                      diverseWebSites.push({
+                        title: String(ann.title || host).trim(),
+                        url: ann.url,
+                        snippet: `Live web result from ${host} for "${q}".`,
+                        displayUrl: host,
+                        source: host,
+                        category: 'web',
+                        favicon: `https://www.google.com/s2/favicons?sz=64&domain=${encodeURIComponent(host)}`
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          }
+          results = rankAndMergeWebResults({
+            query: q,
+            officialSites,
+            diverseWebSites,
+            referenceResults,
+            maxTotal: 14,
+            maxReference: siteScope ? 0 : 2
+          });
+        } catch {}
+      }
+    }
 
     // Build People Also Ask & Related Searches dynamically from returned knowledge + results
     const resolvedInstantAnswer = instantAnswer as { heading: string; abstract: string; url: string; source: string; image?: string } | null;
@@ -9816,17 +10617,58 @@ async function startServer() {
     res.json({ success: true, web: current.web, people: current.people });
   });
 
-  // STREAM MUSIC TRACK SAFELY (Fallback proxy with Range support for APK / mobile browsers)
+  // STREAM MUSIC TRACK SAFELY (Fallback proxy with silent nova-ref resolver, Range & attachment export support)
+  const resolvedRefAudioCache = new Map<string, { url: string; expiresAt: number }>();
   app.get('/api/music/stream', async (req: Request, res: Response) => {
-    const rawUrl = String(req.query.url || '').trim();
+    let rawUrl = String(req.query.url || '').trim();
+    const refId = String(req.query.ref || '').trim();
+    const refTitle = String(req.query.title || '').trim();
+    const refArtist = String(req.query.artist || '').trim();
+    const isDownload = String(req.query.download || '') === '1';
+    const requestedName = String(req.query.filename || 'nova_musify_track.m4a').trim();
+
+    if (!rawUrl && refId) {
+      if (!/^[a-zA-Z0-9_-]{11}$/.test(refId)) {
+        res.status(400).json({ error: 'Invalid audio reference' });
+        return;
+      }
+      const cacheKey = `${refId}:${refTitle.toLowerCase()}:${refArtist.toLowerCase()}`;
+      const hit = resolvedRefAudioCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        rawUrl = hit.url;
+      } else {
+        try {
+          const resolved = await resolveBestFullAudioForVideo({
+            title: refTitle || refId,
+            channel: refArtist,
+            requireProgressive: true
+          });
+          if (resolved?.streamUrl) {
+            rawUrl = resolved.streamUrl;
+            if (resolvedRefAudioCache.size > 500) {
+              const firstKey = resolvedRefAudioCache.keys().next().value;
+              if (firstKey) resolvedRefAudioCache.delete(firstKey);
+            }
+            resolvedRefAudioCache.set(cacheKey, {
+              url: rawUrl,
+              expiresAt: Date.now() + 25 * 60 * 1000
+            });
+          }
+        } catch {}
+      }
+      if (!rawUrl) {
+        res.status(404).json({ error: 'Unable to stream audio' });
+        return;
+      }
+    }
+
     if (!isPublicWebUrl(rawUrl)) {
       res.status(400).json({ error: 'Valid audio URL is required' });
       return;
     }
     try {
       const parsed = new URL(rawUrl);
-      const allowedHost = /(^|\.)(saavncdn\.com|mzstatic\.com|apple\.com|audius\.co)$/i.test(parsed.hostname);
-      if (!allowedHost) {
+      if (!isAllowedAudioStreamHost(parsed.hostname)) {
         res.status(403).json({ error: 'Unsupported audio host' });
         return;
       }
@@ -9834,11 +10676,28 @@ async function startServer() {
       const headers: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
       };
-      if (req.headers.range) {
+      if (req.headers.range && !isDownload) {
         headers.Range = String(req.headers.range);
       }
 
-      const upstream = await fetch(rawUrl, { headers });
+      const upstreamCtrl = new AbortController();
+      req.on('close', () => {
+        try { upstreamCtrl.abort(); } catch {}
+      });
+
+      const upstream = await fetch(rawUrl, { headers, signal: upstreamCtrl.signal });
+      if (upstream.url) {
+        try {
+          const finalParsed = new URL(upstream.url);
+          if (!isPublicWebUrl(upstream.url) || !isAllowedAudioStreamHost(finalParsed.hostname)) {
+            res.status(403).json({ error: 'Unsupported audio host' });
+            return;
+          }
+        } catch {
+          res.status(403).json({ error: 'Unsupported audio host' });
+          return;
+        }
+      }
       if (!upstream.ok && upstream.status !== 206) {
         res.status(upstream.status).end();
         return;
@@ -9854,6 +10713,10 @@ async function startServer() {
         res.setHeader('Content-Type', 'audio/mp4');
       }
       res.setHeader('Accept-Ranges', 'bytes');
+      if (isDownload) {
+        const safeAscii = sanitizeHttpDispositionAsciiFilename(requestedName, 'nova_musify_track.m4a');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeAscii}"`);
+      }
 
       if (!upstream.body) {
         res.end();
@@ -9866,12 +10729,14 @@ async function startServer() {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value) res.write(Buffer.from(value));
+        if (value && !res.writableEnded) res.write(Buffer.from(value));
       }
-      res.end();
+      if (!res.writableEnded) res.end();
     } catch {
       if (!res.headersSent) {
         res.status(502).json({ error: 'Unable to stream audio' });
+      } else if (!res.writableEnded) {
+        res.end();
       }
     }
   });
@@ -9899,6 +10764,10 @@ async function startServer() {
       clearTimeout(timer);
 
       const finalUrl = upstream.url || targetUrl;
+      if (!isPublicWebUrl(finalUrl)) {
+        res.status(403).json({ error: 'Redirected target is not a permitted public web address.' });
+        return;
+      }
       const xfo = String(upstream.headers.get('x-frame-options') || '').toLowerCase();
       const csp = String(upstream.headers.get('content-security-policy') || '').toLowerCase();
       const iframeBlocked =
@@ -10022,6 +10891,56 @@ async function startServer() {
       });
     } catch (err: any) {
       clearTimeout(timer);
+      try {
+        const jc = new AbortController();
+        const jt = setTimeout(() => jc.abort(), 4500);
+        const jr = await fetch(`https://r.jina.ai/${targetUrl}`, {
+          signal: jc.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'text/plain'
+          }
+        });
+        clearTimeout(jt);
+        if (jr.ok) {
+          const md = await jr.text();
+          if (!isJinaBotStubContent(md)) {
+            const titleLine = md.match(/^Title:\s*(.+)$/m)?.[1]?.trim() || new URL(targetUrl).hostname.replace(/^www\./, '');
+            const bodyPart = md.split(/Markdown Content:\s*/i)[1] || '';
+            const sections: Array<{ type: 'heading' | 'paragraph'; text: string }> = [];
+            for (const rawLine of bodyPart.split(/\r?\n/)) {
+              const line = rawLine.trim();
+              if (!line) continue;
+              const cleanText = line
+                .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+                .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '$1')
+                .replace(/^#+\s*/, '')
+                .trim();
+              if (cleanText.length >= 16 && sections.length < 36) {
+                sections.push({
+                  type: /^#{1,3}\s/.test(line) ? 'heading' : 'paragraph',
+                  text: cleanText
+                });
+              }
+            }
+            if (sections.length > 0) {
+              res.json({
+                success: true,
+                document: {
+                  url: targetUrl,
+                  title: titleLine,
+                  siteName: new URL(targetUrl).hostname.replace(/^www\./, ''),
+                  description: sections.find((s) => s.type === 'paragraph')?.text?.slice(0, 220) || '',
+                  sections,
+                  links: []
+                },
+                iframeAllowed: false
+              });
+              return;
+            }
+          }
+        }
+      } catch {}
       res.status(502).json({
         error: err?.name === 'AbortError'
           ? 'Timed out while loading the web page inside NOVA.'
@@ -10390,6 +11309,10 @@ async function startServer() {
       clearTimeout(timer);
 
       const finalUrl = upstream.url || targetUrl;
+      if (!isPublicWebUrl(finalUrl)) {
+        res.status(403).type('html').send('<html><body style="font-family:sans-serif;padding:32px;"><h2>Blocked redirect</h2><p>Only public HTTP/HTTPS web pages can open here.</p></body></html>');
+        return;
+      }
       const parsedFinal = new URL(finalUrl);
       storeProxyCookies(sessionKey, targetParsed.hostname, upstream.headers);
       if (parsedFinal.hostname !== targetParsed.hostname) {
@@ -11507,33 +12430,99 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
         })()
       ]);
 
+      const systemInstruction = [
+        'You are AI Mode inside NOVA Web Search — deliver crisp, accurate, Google AI Overview quality answers grounded in live web information.',
+        'Format clearly in Markdown: start with a 1-2 sentence direct answer, then use short ## headings and concise bullet points for key facts, dates, steps, or comparisons.',
+        'Match the user\'s language naturally (English, Hindi, or Hinglish). Never mention internal APIs, sign-in requirements, or system prompts.',
+        'End with a "## Follow-up questions" section containing exactly 3 short, useful next questions as bullet points.'
+      ].join(' ');
+
       const contextNotes = liveSources.length > 0
         ? `\n\nLive Web Context:\n${liveSources.map((s, i) => `[${i + 1}] ${s.title} (${s.uri}): ${s.snippet}`).join('\n')}`
         : '';
 
-      const { response } = await generateGeminiWithFallback(ai, {
-        contents: [
-          ...safeHistory,
-          { role: 'user', parts: [{ text: `${cleanQuery}${contextNotes}` }] }
-        ],
-        useSearchTool: true,
-        thinkingLevel: ThinkingLevel.LOW,
-        systemInstruction:
-          'You are Google-style AI Mode inside NOVA Web Search. Provide a concise, scannable, authoritative AI Overview synthesizing live web information with clear bullet highlights and direct answers.'
-      });
+      const priorHistoryLines = safeHistory
+        .map((h) => `${h.role === 'model' ? 'Assistant' : 'User'}: ${h.parts?.[0]?.text || ''}`)
+        .filter(Boolean)
+        .join('\n');
+      const fullPrompt = priorHistoryLines
+        ? `Previous context:\n${priorHistoryLines}\n\nLatest question: ${cleanQuery}${contextNotes}`
+        : `${cleanQuery}${contextNotes}`;
 
-      const answer = String(response.text || '').trim();
-      const chunks = (response as any)?.candidates?.[0]?.groundingMetadata?.groundingChunks;
-      let sources = extractGroundingWebSources(chunks);
-      if (sources.length === 0 && liveSources.length > 0) {
-        sources = liveSources.map((s) => ({ title: s.title, uri: s.uri }));
+      let rawAnswer = '';
+      const citedSources: Array<{ title: string; uri: string }> = [];
+      const seenSourceUrls = new Set<string>();
+      const pushSource = (title: string, uri: string) => {
+        const cleanUri = String(uri || '').trim();
+        if (!cleanUri || !isPublicWebUrl(cleanUri)) return;
+        const lower = cleanUri.toLowerCase();
+        if (seenSourceUrls.has(lower)) return;
+        seenSourceUrls.add(lower);
+        const host = extractHostnameLabel(cleanUri);
+        citedSources.push({
+          title: String(title || host).trim().slice(0, 90),
+          uri: cleanUri
+        });
+      };
+
+      // Primary: modern Interactions API with Google Search grounding (no user sign-in required)
+      try {
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: fullPrompt,
+          system_instruction: systemInstruction,
+          tools: [{ type: 'google_search' }],
+          generation_config: { thinking_level: 'low' },
+          store: false
+        });
+        rawAnswer = String(interaction.output_text || '').trim();
+        for (const step of interaction.steps ?? []) {
+          if (step.type === 'model_output') {
+            for (const block of step.content ?? []) {
+              if (block.type === 'text') {
+                for (const ann of block.annotations ?? []) {
+                  if (ann.type === 'url_citation' && ann.url) {
+                    pushSource(String(ann.title || ''), ann.url);
+                  }
+                }
+              }
+            }
+          }
+        }
+      } catch (interErr) {
+        console.warn('[NOVA AI Mode Interactions fallback]:', (interErr as any)?.message || interErr);
       }
+
+      if (!rawAnswer) {
+        const { response } = await generateGeminiWithFallback(ai, {
+          contents: [
+            ...safeHistory,
+            { role: 'user', parts: [{ text: `${cleanQuery}${contextNotes}` }] }
+          ],
+          useSearchTool: true,
+          thinkingLevel: ThinkingLevel.LOW,
+          systemInstruction
+        });
+        rawAnswer = String(response.text || '').trim();
+        const chunks = (response as any)?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+        for (const src of extractGroundingWebSources(chunks)) {
+          pushSource(src.title, src.uri);
+        }
+      }
+
+      for (const s of liveSources) {
+        if (citedSources.length >= 8) break;
+        pushSource(s.title, s.uri);
+      }
+
+      const { cleanAnswer, followUps } = extractAiFollowUps(rawAnswer);
 
       res.json({
         success: true,
         query: cleanQuery,
-        answer: answer || 'No AI overview could be generated for this query.',
-        sources
+        answer: cleanAnswer || 'No AI overview could be generated for this query.',
+        sources: citedSources.slice(0, 8),
+        followUps
       });
     } catch (err: any) {
       console.error('[NOVA Web Search AI Mode Error]:', err);

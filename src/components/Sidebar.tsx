@@ -40,7 +40,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       title: 'Watch & Search',
       items: [
         { key: 'reels', label: 'Reels', icon: 'fa-solid fa-clapperboard' },
-        { key: 'watch', label: 'Watch Videos', icon: 'fa-brands fa-youtube' },
+        { key: 'watch', label: 'Watch Videos', icon: 'fa-solid fa-play' },
         { key: 'websearch', label: 'Web Search', icon: 'fa-brands fa-google' },
         { key: 'ai', label: 'NOVA AI', icon: 'fa-solid fa-wand-magic-sparkles' },
         { key: 'map', label: 'Live Map', icon: 'fa-solid fa-location-dot' }
@@ -186,7 +186,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }`}
           title="Watch Videos"
         >
-          <i className="fa-brands fa-youtube text-lg"></i>
+          <i className="fa-solid fa-play text-lg"></i>
           <span className="text-[10px] font-medium">Watch</span>
         </button>
 

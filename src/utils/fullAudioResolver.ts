@@ -5,6 +5,10 @@ import {
   isFullLengthTrack,
   type MusicGenreCategory
 } from './socialLogic';
+import {
+  isLikelyHollywoodTrack,
+  searchSilentMusicCatalog
+} from './ytMusicCatalog';
 
 export interface NormalizedMusicTrack {
   id: string;
@@ -341,13 +345,19 @@ export function scoreFullAudioCandidate(params: {
   return score;
 }
 
-export async function searchJioSaavnDirectSongs(query: string, limit = 15): Promise<NormalizedMusicTrack[]> {
+export async function searchJioSaavnDirectSongs(
+  query: string,
+  limit = 20,
+  page = 1
+): Promise<NormalizedMusicTrack[]> {
   const q = String(query || '').trim();
   if (!q) return [];
+  const safePage = Math.max(1, Math.min(200, Math.floor(Number(page) || 1)));
+  const safeLimit = Math.min(40, Math.max(5, Math.floor(Number(limit) || 20)));
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5000);
+  const timer = setTimeout(() => ctrl.abort(), 5500);
   try {
-    const url = `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=${Math.min(30, Math.max(5, limit))}&q=${encodeURIComponent(q)}`;
+    const url = `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&n=${safeLimit}&p=${safePage}&q=${encodeURIComponent(q)}`;
     const res = await fetch(url, {
       signal: ctrl.signal,
       headers: {
@@ -370,6 +380,256 @@ export async function searchJioSaavnDirectSongs(query: string, limit = 15): Prom
     clearTimeout(timer);
   }
 }
+
+export async function fetchJioSaavnTrendingSongs(
+  language: 'hindi' | 'english' | 'punjabi' | 'haryanvi' | 'telugu' | 'tamil' = 'hindi',
+  limit = 30
+): Promise<NormalizedMusicTrack[]> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const url = `https://www.jiosaavn.com/api.php?__call=content.getTrending&_format=json&_marker=0&api_version=4&ctx=web6dot0&entity_type=song&entity_language=${encodeURIComponent(language)}`;
+    const res = await fetch(url, {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        Accept: 'application/json'
+      }
+    });
+    if (!res.ok) return [];
+    const data: any = await res.json();
+    const list = Array.isArray(data) ? data : Array.isArray(data?.results) ? data.results : [];
+    const tracks: NormalizedMusicTrack[] = [];
+    for (const item of list) {
+      const normalized = normalizeJioSaavnWebSongResult(item);
+      if (normalized) tracks.push(normalized);
+      if (tracks.length >= limit) break;
+    }
+    return tracks;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isCleanOriginalMusicTrack(track: NormalizedMusicTrack): boolean {
+  const t = `${track.title} ${track.artist}`.toLowerCase();
+  return !/\b(karaoke|originally perfomed|originally performed|melody karaoke|8-bit arcade|instrumental tribute|ringtone)\b/i.test(
+    t
+  );
+}
+
+const BOLLYWOOD_DISCOVERY_QUERIES = [
+  'Bollywood Hits',
+  'Arijit Singh Hits',
+  'Hindi Romantic Songs',
+  '90s Bollywood Evergreen',
+  '2000s Bollywood Hits',
+  'Kishore Kumar Hits',
+  'Shreya Ghoshal Songs',
+  'Pritam Bollywood',
+  'Atif Aslam Songs',
+  'KK Bollywood Hits',
+  'Hindi Party Dance Songs',
+  'Sonu Nigam Classic',
+  'Lata Mangeshkar Hits',
+  'A R Rahman Hindi',
+  'Hindi Sad Songs',
+  'New Hindi Songs 2025',
+  'New Hindi Songs 2026',
+  'Kumar Sanu Alka Yagnik',
+  'Jubin Nautiyal Hits',
+  'Udit Narayan Hits',
+  'Vishal Mishra Hindi',
+  'Darshan Raval Hindi',
+  'B Praak Sad Songs',
+  'Honey Singh Bollywood'
+];
+
+const HOLLYWOOD_DISCOVERY_QUERIES = [
+  'The Weeknd',
+  'Taylor Swift',
+  'Ed Sheeran',
+  'Eminem',
+  'Justin Bieber',
+  'Billie Eilish',
+  'Ariana Grande',
+  'Dua Lipa',
+  'Coldplay',
+  'Imagine Dragons',
+  'Bruno Mars',
+  'Drake Hits',
+  'Alan Walker',
+  'Maroon 5',
+  'Rihanna',
+  'Linkin Park',
+  'Charlie Puth',
+  'Shawn Mendes',
+  'Post Malone',
+  'Katy Perry',
+  'Michael Jackson',
+  'Lady Gaga',
+  'Adele',
+  'Hollywood Movie Songs'
+];
+
+export async function discoverLiveMusicCatalogPage(params: {
+  genre?: string;
+  artist?: string;
+  query?: string;
+  page?: number;
+}): Promise<NormalizedMusicTrack[]> {
+  const genre = String(params.genre || 'all').trim().toLowerCase();
+  const artist = String(params.artist || '').trim();
+  const customQuery = String(params.query || '').trim();
+  const page = Math.max(1, Math.floor(Number(params.page) || 1));
+
+  if (customQuery || artist) {
+    const q = customQuery || artist;
+    const [j1, j2, sc] = await Promise.all([
+      searchJioSaavnDirectSongs(q, 30, ((page - 1) % 5) + 1),
+      page === 1 ? searchJioSaavnDirectSongs(q, 30, 2) : Promise.resolve([]),
+      genre === 'hollywood' ? searchSoundCloudFullTracks(q, 6) : Promise.resolve([])
+    ]);
+    const combined: NormalizedMusicTrack[] = [...j1, ...j2];
+    for (const s of sc) {
+      combined.push({
+        id: `sc_live_${Buffer.from(`${s.title}_${s.artist}`).toString('base64url').slice(0, 14)}`,
+        title: s.title,
+        artist: s.artist,
+        genre: 'hollywood',
+        cover: s.cover,
+        url: s.streamUrl,
+        duration: s.durationSeconds,
+        totalDuration: s.durationSeconds,
+        isFullSong: true,
+        snippetStart: Math.min(25, Math.floor(s.durationSeconds * 0.2)),
+        snippetEnd: s.durationSeconds
+      });
+    }
+    return combined;
+  }
+
+  if (genre === 'bollywood') {
+    const seed = BOLLYWOOD_DISCOVERY_QUERIES[(page - 1) % BOLLYWOOD_DISCOVERY_QUERIES.length];
+    const subPage = ((Math.floor((page - 1) / BOLLYWOOD_DISCOVERY_QUERIES.length)) % 3) + 1;
+    const [searchList, trendingList, silentList] = await Promise.all([
+      searchJioSaavnDirectSongs(seed, 30, subPage),
+      page === 1 ? fetchJioSaavnTrendingSongs('hindi', 24) : Promise.resolve([]),
+      searchSilentMusicCatalog(seed, 16, { gl: 'IN', preferredGenre: 'bollywood' })
+    ]);
+    const clean = [...trendingList, ...searchList, ...silentList].filter(isCleanOriginalMusicTrack);
+    if (clean.length > 0) return clean;
+    return (await searchJioSaavnDirectSongs('Arijit Singh Bollywood', 35, 1)).filter(isCleanOriginalMusicTrack);
+  }
+
+  if (genre === 'hollywood') {
+    const seed = HOLLYWOOD_DISCOVERY_QUERIES[(page - 1) % HOLLYWOOD_DISCOVERY_QUERIES.length];
+    const subPage = ((Math.floor((page - 1) / HOLLYWOOD_DISCOVERY_QUERIES.length)) % 3) + 1;
+    const [searchList, trendingEn, silentList, scList, auList] = await Promise.all([
+      searchJioSaavnDirectSongs(seed, 30, subPage),
+      page === 1 ? fetchJioSaavnTrendingSongs('english', 24) : Promise.resolve([]),
+      searchSilentMusicCatalog(seed, 16, { gl: 'US', preferredGenre: 'hollywood' }),
+      searchSoundCloudFullTracks(seed, 6),
+      searchAudiusFullTracks(seed, 6)
+    ]);
+    const out: NormalizedMusicTrack[] = [...trendingEn, ...searchList, ...silentList]
+      .filter(isCleanOriginalMusicTrack)
+      .filter(isLikelyHollywoodTrack);
+    for (const s of scList) {
+      const candidate: NormalizedMusicTrack = {
+        id: `sc_holly_${Buffer.from(`${s.title}_${s.artist}`).toString('base64url').slice(0, 14)}`,
+        title: s.title,
+        artist: s.artist,
+        genre: 'hollywood',
+        cover: s.cover,
+        url: s.streamUrl,
+        duration: s.durationSeconds,
+        totalDuration: s.durationSeconds,
+        isFullSong: true,
+        snippetStart: Math.min(25, Math.floor(s.durationSeconds * 0.2)),
+        snippetEnd: s.durationSeconds
+      };
+      if (isLikelyHollywoodTrack(candidate)) out.push(candidate);
+    }
+    for (const a of auList) {
+      const candidate: NormalizedMusicTrack = {
+        id: `au_holly_${Buffer.from(`${a.title}_${a.artist}`).toString('base64url').slice(0, 14)}`,
+        title: a.title,
+        artist: a.artist,
+        genre: 'hollywood',
+        cover: a.cover,
+        url: a.streamUrl,
+        duration: a.durationSeconds,
+        totalDuration: a.durationSeconds,
+        isFullSong: true,
+        snippetStart: Math.min(25, Math.floor(a.durationSeconds * 0.2)),
+        snippetEnd: a.durationSeconds
+      };
+      if (isLikelyHollywoodTrack(candidate)) out.push(candidate);
+    }
+    if (out.length > 0) return out;
+    const fallbackEn = await searchSilentMusicCatalog('Top Global Pop Hits English', 20, {
+      gl: 'US',
+      preferredGenre: 'hollywood'
+    });
+    return fallbackEn.filter(isLikelyHollywoodTrack);
+  }
+
+  // Balanced 'all' or regional genres
+  if (genre === 'haryanvi' || genre === 'punjabi' || genre === 'sufi') {
+    const langMap: Record<string, 'haryanvi' | 'punjabi' | 'hindi'> = {
+      haryanvi: 'haryanvi',
+      punjabi: 'punjabi',
+      sufi: 'hindi'
+    };
+    const qMap: Record<string, string> = {
+      haryanvi: 'Haryanvi Hits Masoom Sharma',
+      punjabi: 'Punjabi Hits Diljit Sidhu',
+      sufi: 'Sufi Bollywood Qawwali'
+    };
+    const [searchList, trend, silentList] = await Promise.all([
+      searchJioSaavnDirectSongs(qMap[genre], 26, page),
+      page === 1 ? fetchJioSaavnTrendingSongs(langMap[genre], 20) : Promise.resolve([]),
+      searchSilentMusicCatalog(qMap[genre], 12, {
+        gl: 'IN',
+        preferredGenre: genre === 'sufi' ? undefined : genre
+      })
+    ]);
+    return [...trend, ...searchList, ...silentList];
+  }
+
+  if (genre === 'south') {
+    const [tel, tam, searchList] = await Promise.all([
+      page === 1 ? fetchJioSaavnTrendingSongs('telugu', 15) : Promise.resolve([]),
+      page === 1 ? fetchJioSaavnTrendingSongs('tamil', 15) : Promise.resolve([]),
+      searchJioSaavnDirectSongs('Anirudh Tollywood Hits', 30, page)
+    ]);
+    return [...tel, ...tam, ...searchList];
+  }
+
+  // 'all' mixes Bollywood + Hollywood + Trending Hindi & English
+  const bSeed = BOLLYWOOD_DISCOVERY_QUERIES[(page - 1) % BOLLYWOOD_DISCOVERY_QUERIES.length];
+  const hSeed = HOLLYWOOD_DISCOVERY_QUERIES[(page - 1) % HOLLYWOOD_DISCOVERY_QUERIES.length];
+  const subPage = Math.floor((page - 1) / BOLLYWOOD_DISCOVERY_QUERIES.length) + 1;
+  const [bList, hList, bSilent, hSilent] = await Promise.all([
+    searchJioSaavnDirectSongs(bSeed, 20, subPage),
+    searchJioSaavnDirectSongs(hSeed, 20, subPage),
+    searchSilentMusicCatalog(bSeed, 10, { gl: 'IN', preferredGenre: 'bollywood' }),
+    searchSilentMusicCatalog(hSeed, 10, { gl: 'US', preferredGenre: 'hollywood' })
+  ]);
+  const bMerged = [...bList, ...bSilent];
+  const hMerged = [...hList, ...hSilent].filter(isLikelyHollywoodTrack);
+  const interleaved: NormalizedMusicTrack[] = [];
+  const max = Math.max(bMerged.length, hMerged.length);
+  for (let i = 0; i < max; i++) {
+    if (i < bMerged.length) interleaved.push(bMerged[i]);
+    if (i < hMerged.length) interleaved.push(hMerged[i]);
+  }
+  return interleaved;
+}
+
 
 let cachedScClientId = '';
 let cachedScClientExpiresAt = 0;
@@ -514,6 +774,7 @@ export async function searchAudiusFullTracks(
 export async function resolveBestFullAudioForVideo(params: {
   title: string;
   channel: string;
+  requireProgressive?: boolean;
 }): Promise<FullAudioResolution | null> {
   const queries = extractSongSearchQueries(params.title, params.channel);
   if (queries.length === 0) return null;
@@ -555,6 +816,7 @@ export async function resolveBestFullAudioForVideo(params: {
   }
 
   for (const sc of scTracks) {
+    if (params.requireProgressive && sc.isHls) continue;
     const score = scoreFullAudioCandidate({
       queryTitle: params.title,
       queryChannel: params.channel,
@@ -570,7 +832,7 @@ export async function resolveBestFullAudioForVideo(params: {
         matchedTitle: sc.title,
         matchedArtist: sc.artist,
         isHls: sc.isHls,
-        score
+        score: sc.isHls ? score - 60 : score
       });
     }
   }

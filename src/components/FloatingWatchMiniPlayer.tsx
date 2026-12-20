@@ -22,6 +22,7 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
   onShowToast
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [minimized, setMinimized] = useState(false);
   const [sizePreset, setSizePreset] = useState<WatchPipSizePreset>('medium');
   const [isPlaying, setIsPlaying] = useState(session.isPlaying !== false);
@@ -29,12 +30,23 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
   const [autoMutedByBrowser, setAutoMutedByBrowser] = useState(false);
   const [buffering, setBuffering] = useState(true);
   const [streamError, setStreamError] = useState(false);
+  const [useShieldedFallback, setUseShieldedFallback] = useState<boolean>(
+    !session.useOfflinePlayback && session.useNativeStream === false
+  );
   const [retryTick, setRetryTick] = useState(0);
   const autoRetriedRef = useRef<string>('');
   const [currentTimeSec, setCurrentTimeSec] = useState(session.currentTimeSec || 0);
   const [durationSec, setDurationSec] = useState(0);
-  const [osPipActive, setOsPipActive] = useState(false);
   const initialSeekDoneRef = useRef(false);
+
+  const sendYtMiniCmd = (func: string, args: unknown[] = []) => {
+    try {
+      ytIframeRef.current?.contentWindow?.postMessage(
+        JSON.stringify({ event: 'command', func, args }),
+        '*'
+      );
+    } catch {}
+  };
 
   const aspectRatio = session.video.isShort ? 9 / 16 : 16 / 9;
 
@@ -96,9 +108,10 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
     initialSeekDoneRef.current = false;
     autoRetriedRef.current = '';
     setStreamError(false);
+    setUseShieldedFallback(!session.useOfflinePlayback && session.useNativeStream === false);
     setBuffering(true);
     setCurrentTimeSec(session.currentTimeSec || 0);
-  }, [session.video.videoId]);
+  }, [session.video.videoId, session.useOfflinePlayback, session.useNativeStream]);
 
   const desiredSpeedRef = useRef<number>(session.playbackSpeed || 1.0);
   const programmaticRateRef = useRef<boolean>(false);
@@ -183,9 +196,7 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
       void tryEnterOsPip();
     }
 
-    const onEnterPip = () => setOsPipActive(true);
     const onLeavePip = () => {
-      setOsPipActive(false);
       syncRate();
     };
     const onVisibility = () => {
@@ -198,7 +209,6 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
     };
     const onFocus = () => syncRate();
 
-    vid.addEventListener('enterpictureinpicture', onEnterPip);
     vid.addEventListener('leavepictureinpicture', onLeavePip);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('focus', onFocus);
@@ -229,7 +239,6 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
     } catch {}
 
     return () => {
-      vid.removeEventListener('enterpictureinpicture', onEnterPip);
       vid.removeEventListener('leavepictureinpicture', onLeavePip);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
@@ -346,6 +355,16 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
   };
 
   const handleTogglePlayPause = () => {
+    if (useShieldedFallback && !session.useOfflinePlayback) {
+      if (isPlaying) {
+        sendYtMiniCmd('pauseVideo');
+        setIsPlaying(false);
+      } else {
+        sendYtMiniCmd('playVideo');
+        setIsPlaying(true);
+      }
+      return;
+    }
     const vid = videoRef.current;
     if (!vid) return;
     if (vid.paused) {
@@ -357,31 +376,19 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
   };
 
   const handleToggleMute = () => {
+    if (useShieldedFallback && !session.useOfflinePlayback) {
+      const nextMuted = !isMuted;
+      sendYtMiniCmd(nextMuted ? 'mute' : 'unMute');
+      setIsMuted(nextMuted);
+      if (!nextMuted) setAutoMutedByBrowser(false);
+      return;
+    }
     const vid = videoRef.current;
     if (!vid) return;
     const nextMuted = !vid.muted;
     vid.muted = nextMuted;
     setIsMuted(nextMuted);
     if (!nextMuted) setAutoMutedByBrowser(false);
-  };
-
-  const handlePopOutOsPip = async () => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    try {
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture();
-        setOsPipActive(false);
-        return;
-      }
-      if (document.pictureInPictureEnabled && !(vid as any).disablePictureInPicture) {
-        await vid.requestPictureInPicture();
-        setOsPipActive(true);
-        onShowToast?.('Popped out into OS floating Picture-in-Picture window!', 'success');
-        return;
-      }
-    } catch {}
-    onShowToast?.('Floating mini-player stays active here; your browser may require HTTPS/gesture for OS pop-out.', 'info');
   };
 
   const handleReturn = async () => {
@@ -395,7 +402,7 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
       ...session,
       currentTimeSec: Number.isFinite(liveTime) ? liveTime : session.currentTimeSec,
       isPlaying,
-      useNativeStream: false
+      useNativeStream: !session.useOfflinePlayback && !useShieldedFallback
     });
   };
 
@@ -547,87 +554,108 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
 
       {/* Video Surface (kept mounted even when minimized with pointer-events-none h-0 so audio & OS PiP keep playing seamlessly!) */}
       <div className={minimized ? 'relative h-0 overflow-hidden pointer-events-none opacity-0' : 'relative w-full bg-black aspect-video'}>
-        <video
-          key={`${session.video.videoId}-${retryTick}`}
-          ref={videoRef}
-          data-testid="watch-pip-video"
-          src={streamSrc}
-          poster={session.video.thumb || `https://i.ytimg.com/vi/${session.video.videoId}/hqdefault.jpg`}
-          autoPlay={session.isPlaying !== false}
-          playsInline
-          preload="auto"
-          onWaiting={() => setBuffering(true)}
-          onLoadedData={() => {
-            setBuffering(false);
-            setStreamError(false);
-          }}
-          onCanPlay={() => {
-            setBuffering(false);
-            setStreamError(false);
-            if (!initialSeekDoneRef.current && videoRef.current && (session.currentTimeSec || 0) > 0.5) {
-              initialSeekDoneRef.current = true;
-              try {
-                const dur = videoRef.current.duration;
-                const safeT =
-                  Number.isFinite(dur) && dur > 1 ? Math.min(session.currentTimeSec, dur - 0.4) : session.currentTimeSec;
-                videoRef.current.currentTime = Math.max(0, safeT);
-              } catch {}
-            }
-          }}
-          onLoadedMetadata={() => {
-            setBuffering(false);
-            setStreamError(false);
-            if (videoRef.current) {
-              if (Number.isFinite(videoRef.current.duration)) {
-                setDurationSec(videoRef.current.duration);
+        {!useShieldedFallback || session.useOfflinePlayback ? (
+          <video
+            key={`${session.video.videoId}-${retryTick}`}
+            ref={videoRef}
+            data-testid="watch-pip-video"
+            src={streamSrc}
+            poster={session.video.thumb || `https://i.ytimg.com/vi/${session.video.videoId}/hqdefault.jpg`}
+            autoPlay={session.isPlaying !== false}
+            playsInline
+            preload="auto"
+            onWaiting={() => setBuffering(true)}
+            onLoadedData={() => {
+              setBuffering(false);
+              setStreamError(false);
+            }}
+            onCanPlay={() => {
+              setBuffering(false);
+              setStreamError(false);
+              if (!initialSeekDoneRef.current && videoRef.current && (session.currentTimeSec || 0) > 0.5) {
+                initialSeekDoneRef.current = true;
+                try {
+                  const dur = videoRef.current.duration;
+                  const safeT =
+                    Number.isFinite(dur) && dur > 1 ? Math.min(session.currentTimeSec, dur - 0.4) : session.currentTimeSec;
+                  videoRef.current.currentTime = Math.max(0, safeT);
+                } catch {}
               }
+            }}
+            onLoadedMetadata={() => {
+              setBuffering(false);
+              setStreamError(false);
+              if (videoRef.current) {
+                if (Number.isFinite(videoRef.current.duration)) {
+                  setDurationSec(videoRef.current.duration);
+                }
+                if ((desiredSpeedRef.current || 1) > 0.01) {
+                  videoRef.current.playbackRate = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
+                }
+              }
+            }}
+            onPlay={(e) => {
+              setBuffering(false);
+              setStreamError(false);
+              setIsPlaying(true);
               if ((desiredSpeedRef.current || 1) > 0.01) {
-                videoRef.current.playbackRate = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
+                e.currentTarget.playbackRate = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
               }
-            }
-          }}
-          onPlay={(e) => {
-            setBuffering(false);
-            setStreamError(false);
-            setIsPlaying(true);
-            if ((desiredSpeedRef.current || 1) > 0.01) {
-              e.currentTarget.playbackRate = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
-            }
-          }}
-          onPlaying={(e) => {
-            if ((desiredSpeedRef.current || 1) > 0.01) {
-              e.currentTarget.playbackRate = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
-            }
-          }}
-          onRateChange={(e) => {
-            if (programmaticRateRef.current) return;
-            const target = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
-            if (Math.abs(e.currentTarget.playbackRate - target) > 0.05) {
-              e.currentTarget.playbackRate = target;
-            }
-          }}
-          onPause={() => setIsPlaying(false)}
-          onError={(e) => {
-            const mediaErr = e.currentTarget.error;
-            if (mediaErr && mediaErr.code === 1) return;
-            setBuffering(false);
-            setIsPlaying(false);
-            if (autoRetriedRef.current !== session.video.videoId) {
-              autoRetriedRef.current = session.video.videoId;
-              setTimeout(() => setRetryTick((t) => t + 1), 350);
-              return;
-            }
-            setStreamError(true);
-          }}
-          onTimeUpdate={(e) => {
-            setCurrentTimeSec(e.currentTarget.currentTime || 0);
-            if (Number.isFinite(e.currentTarget.duration)) {
-              setDurationSec(e.currentTarget.duration);
-            }
-          }}
-          onClick={handleTogglePlayPause}
-          className="w-full h-full object-contain bg-black cursor-pointer"
-        />
+            }}
+            onPlaying={(e) => {
+              if ((desiredSpeedRef.current || 1) > 0.01) {
+                e.currentTarget.playbackRate = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
+              }
+            }}
+            onRateChange={(e) => {
+              if (programmaticRateRef.current) return;
+              const target = Math.min(4.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
+              if (Math.abs(e.currentTarget.playbackRate - target) > 0.05) {
+                e.currentTarget.playbackRate = target;
+              }
+            }}
+            onPause={() => setIsPlaying(false)}
+            onError={(e) => {
+              const mediaErr = e.currentTarget.error;
+              if (mediaErr && mediaErr.code === 1) return;
+              setIsPlaying(false);
+              if (!session.useOfflinePlayback) {
+                setUseShieldedFallback(true);
+                setStreamError(false);
+                setBuffering(true);
+                return;
+              }
+              setBuffering(false);
+              setStreamError(true);
+            }}
+            onTimeUpdate={(e) => {
+              setCurrentTimeSec(e.currentTarget.currentTime || 0);
+              if (Number.isFinite(e.currentTarget.duration)) {
+                setDurationSec(e.currentTarget.duration);
+              }
+            }}
+            onClick={handleTogglePlayPause}
+            className="w-full h-full object-contain bg-black cursor-pointer"
+          />
+        ) : (
+          <iframe
+            ref={ytIframeRef}
+            title={session.video.title}
+            src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(session.video.videoId)}?enablejsapi=1&controls=0&modestbranding=1&rel=0&iv_load_policy=3&disablekb=1&fs=0&playsinline=1&autoplay=${
+              session.isPlaying !== false ? 1 : 0
+            }&start=${Math.floor(currentTimeSec || 0)}&origin=${encodeURIComponent(
+              typeof window !== 'undefined' ? window.location.origin : ''
+            )}`}
+            allow="autoplay; encrypted-media; picture-in-picture"
+            onLoad={() => {
+              setBuffering(false);
+              setStreamError(false);
+              const target = Math.min(2.0, Math.max(0.25, desiredSpeedRef.current || 1.0));
+              sendYtMiniCmd('setPlaybackRate', [target]);
+            }}
+            className="w-full h-full border-0 pointer-events-none select-none bg-black"
+          />
+        )}
 
         {!minimized && streamError && (
           <div className="absolute inset-0 bg-black/85 flex flex-col items-center justify-center gap-2 p-3 text-center z-10">
@@ -702,21 +730,6 @@ export const FloatingWatchMiniPlayer: React.FC<FloatingWatchMiniPlayerProps> = (
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              data-testid="watch-pip-os-btn"
-              onClick={handlePopOutOsPip}
-              className={`px-2 py-1 rounded-md text-[10px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
-                osPipActive
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-white/15 hover:bg-white/25 text-white'
-              }`}
-              title="Pop out over phone home screen / other apps (OS Picture-in-Picture)"
-            >
-              <i className="fa-solid fa-clone text-[9px]"></i>
-              <span>{rect.width < 215 ? 'PiP' : 'Pop Out'}</span>
-            </button>
-
             {/* Bottom-right custom resize grip */}
             <div
               data-testid="watch-pip-resize-handle"

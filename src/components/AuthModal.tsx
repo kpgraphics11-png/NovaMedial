@@ -625,11 +625,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             <div className="p-4 rounded-2xl bg-[#111115] border border-zinc-800/90 space-y-2">
               <div className="w-9 h-9 rounded-xl bg-red-500/12 text-red-400 flex items-center justify-center text-sm">
-                <i className="fa-brands fa-youtube"></i>
+                <i className="fa-solid fa-play"></i>
               </div>
               <h3 className="text-sm font-semibold text-white">Watch Up to 4x Speed</h3>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                YouTube Shorts, feeds, live location map &amp; zero-lag turbo speed.
+                Short clips, trending videos, live location map &amp; zero-lag turbo speed.
               </p>
             </div>
           </div>

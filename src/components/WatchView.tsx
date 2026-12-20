@@ -9,15 +9,17 @@ import {
 } from '../types/index.ts';
 import { api } from '../services/api.ts';
 import {
-  buildYouTubeFastEmbedUrl,
+  clampNativeVideoSpeed,
   clampWatchPlaybackSpeed,
-  computeDriftAnchoredTurboStep,
-  computeSmoothTurboCadence,
   WatchDownloadQuality,
   WATCH_DOWNLOAD_QUALITY_OPTIONS,
+  computeSmoothTurboCadence,
+  computeWatchAudioGainConfig,
+  computeWatchGestureLevel,
   computeWatchHybridSpeedPlan,
   computeWatchLandscapeLayout,
   detectPhoneLandscapeTilt,
+  detectWatchActualQualityLabel,
   estimateWatchDownloadSizeLabel,
   extractYouTubeChannelIdentifier,
   extractYouTubeVideoId,
@@ -25,14 +27,16 @@ import {
   getWatchSpeedHudDisplay,
   isPhysicalPhoneLandscape,
   isTurboSeekSettled,
+  mapWatchBrightnessPercentToVisualStyle,
+  mapWatchSwipeDeltasToVisualAxes,
   normalizeWatchDownloadQuality,
+  parseWatchLengthToSeconds,
   rankWatchRecommendations,
   resolveWatchAutoLandscapeState,
+  resolveWatchSwipeGestureSide,
   shouldEnforceHtml5PlaybackRate,
   shouldReapplyWatchNativeRate,
-  shouldShowWatchEndScreenHideControl,
   shouldSyncYouTubeNativeRate,
-  shouldUseDirectServerDownload,
   splitWatchVideosAndShorts,
   type PhoneLandscapeTiltSide,
   type WatchLandscapeTrigger
@@ -42,7 +46,6 @@ import {
   clearAllOfflineWatchVideos,
   computeOfflineStorageSummary,
   deleteOfflineWatchVideo,
-  fetchImageAsDataUrl,
   filterOfflineWatchVideos,
   formatOfflineFileSize,
   getOfflineWatchVideoRecord,
@@ -50,10 +53,26 @@ import {
   mergeOfflineWatchRecord,
   OfflineWatchVideoMeta,
   purgeUnverifiedOfflineWatchVideos,
-  sanitizeOfflineVideoFilename,
-  saveOfflineWatchVideo,
   toYouTubeVideoItem
 } from '../utils/watchOffline.ts';
+import {
+  cancelWatchDownloadJob,
+  getWatchDownloadSnapshot,
+  isWatchDownloadActive,
+  registerWatchDownloadToast,
+  startWatchExportDownload,
+  startWatchOfflineDownload,
+  subscribeWatchDownloads,
+  subscribeWatchSavedOffline,
+  summarizeActiveWatchDownloads,
+  type WatchDownloadSnapshot
+} from '../utils/watchDownloadManager.ts';
+import {
+  isAllowedExternalEmbedUrl,
+  isEmbedOnlyVideoId
+} from '../utils/ytMusicCatalog.ts';
+import { applyStudioAudioEnhancement, resumeSharedBoostAudioContext } from '../utils/webAudioBoost.ts';
+import { NovaMusifyView } from './NovaMusifyView.tsx';
 
 interface WatchViewProps {
   currentUser?: User | null;
@@ -73,7 +92,7 @@ interface WatchViewProps {
   onShowToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
-type WatchViewMode = 'home' | 'search' | 'channel' | 'player' | 'downloads';
+type WatchViewMode = 'home' | 'search' | 'channel' | 'player' | 'downloads' | 'musify';
 
 const YOUTUBE_CATEGORIES = [
   { id: 'all', label: 'All', query: 'Trending India songs tech 2025' },
@@ -85,7 +104,7 @@ const YOUTUBE_CATEGORIES = [
   { id: 'podcasts', label: 'Podcasts', query: 'Top Hindi English podcasts' }
 ];
 
-const SPEED_PRESETS = [0, 0.25, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4];
+const SPEED_PRESETS = [0, 0.25, 0.5, 1, 1.25, 1.5, 2, 2.25, 2.5, 3, 3.5, 4];
 
 const INITIAL_YOUTUBE_VIDEOS: YouTubeVideoItem[] = [
   {
@@ -117,7 +136,7 @@ const INITIAL_YOUTUBE_VIDEOS: YouTubeVideoItem[] = [
   },
   {
     videoId: 'jNQXAC9IVRw',
-    title: 'Me at the zoo — YouTube Original Classic',
+    title: 'Me at the zoo — Original Classic',
     channel: 'jawed',
     viewCountText: '330M views',
     publishedTimeText: 'Classic',
@@ -157,7 +176,7 @@ const INITIAL_YOUTUBE_SHORTS: YouTubeVideoItem[] = [
   },
   {
     videoId: 'jNQXAC9IVRw',
-    title: 'Me at the zoo — First YouTube Classic',
+    title: 'Me at the zoo — First Classic Clip',
     channel: 'jawed',
     viewCountText: '330M views',
     publishedTimeText: 'Shorts',
@@ -220,43 +239,32 @@ function handleThumbError(e: React.SyntheticEvent<HTMLImageElement>, videoId: st
   }
 }
 
-let ytIframeApiPromise: Promise<any> | null = null;
-function loadYouTubeIframeApi(): Promise<any> {
-  if (typeof window === 'undefined') return Promise.resolve(null);
-  const w = window as any;
-  if (w.YT?.Player) return Promise.resolve(w.YT);
-  if (ytIframeApiPromise) return ytIframeApiPromise;
-  ytIframeApiPromise = new Promise((resolve) => {
-    let settled = false;
-    const finish = (val: any) => {
-      if (settled) return;
-      settled = true;
-      resolve(val);
-    };
-    const timeout = window.setTimeout(() => finish(w.YT?.Player ? w.YT : null), 6000);
-    const prevReady = w.onYouTubeIframeAPIReady;
-    w.onYouTubeIframeAPIReady = () => {
-      window.clearTimeout(timeout);
-      if (typeof prevReady === 'function') {
-        try {
-          prevReady();
-        } catch {}
-      }
-      finish(w.YT?.Player ? w.YT : null);
-    };
-    if (!document.getElementById('nova-yt-iframe-api-script')) {
-      const script = document.createElement('script');
-      script.id = 'nova-yt-iframe-api-script';
-      script.src = 'https://www.youtube.com/iframe_api';
-      script.async = true;
-      script.onerror = () => {
-        window.clearTimeout(timeout);
-        finish(null);
-      };
-      document.head.appendChild(script);
-    }
-  });
-  return ytIframeApiPromise;
+function formatWatchTimestamp(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '0:00';
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function mapQualityToYouTubeKey(q: WatchDownloadQuality): 'hd1080' | 'hd720' | 'large' | 'medium' {
+  if (q === '1080p') return 'hd1080';
+  if (q === '720p') return 'hd720';
+  if (q === '480p') return 'large';
+  return 'medium';
+}
+
+function mapYouTubeKeyToQuality(ytKey: string | undefined): WatchDownloadQuality | null {
+  const k = String(ytKey || '').toLowerCase();
+  if (k === 'hd1080' || k === 'hd1440' || k === 'hd2160' || k === 'highres') return '1080p';
+  if (k === 'hd720') return '720p';
+  if (k === 'large') return '480p';
+  if (k === 'medium' || k === 'small' || k === 'tiny') return '360p';
+  return null;
 }
 
 export const WatchView: React.FC<WatchViewProps> = ({
@@ -299,26 +307,60 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const [subscribedChannels, setSubscribedChannels] = useState<Record<string, boolean>>({});
   const [shareCopied, setShareCopied] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1.0);
-  const [confirmedYtRate, setConfirmedYtRate] = useState<number | null>(null);
   const [isPlayerPlaying, setIsPlayerPlaying] = useState<boolean>(false);
-  const [embedRestricted, setEmbedRestricted] = useState<boolean>(false);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [playerBuffering, setPlayerBuffering] = useState<boolean>(false);
+  const [streamError, setStreamError] = useState<boolean>(false);
+  const [streamRetryTick, setStreamRetryTick] = useState<number>(0);
+  const [playerEngine, setPlayerEngine] = useState<'native' | 'shielded'>('native');
+  const [ytReloadNonce, setYtReloadNonce] = useState<number>(0);
+  const [ytStartAnchorSec, setYtStartAnchorSec] = useState<number>(0);
+  const [confirmedYtRate, setConfirmedYtRate] = useState<number | null>(null);
   const [muteAbove2x, setMuteAbove2x] = useState<boolean>(false);
+  const [showWatchSettings, setShowWatchSettings] = useState<boolean>(false);
+  const [watchSettingsPage, setWatchSettingsPage] = useState<'main' | 'speed' | 'quality'>('main');
+  const [showPlayerHud, setShowPlayerHud] = useState<boolean>(true);
+  const [playerBrightness, setPlayerBrightness] = useState<number>(80);
+  const [playerVolume, setPlayerVolume] = useState<number>(100);
+  const [gestureOverlay, setGestureOverlay] = useState<{
+    type: 'brightness' | 'volume';
+    value: number;
+  } | null>(null);
+  const [hasOpenedMusify, setHasOpenedMusify] = useState<boolean>(false);
+  const [musifyExternalPauseTick, setMusifyExternalPauseTick] = useState<number>(0);
+  const [streamQuality, setStreamQuality] = useState<WatchDownloadQuality>(() => {
+    try {
+      return normalizeWatchDownloadQuality(localStorage.getItem('nova_watch_stream_quality'), '720p');
+    } catch {
+      return '720p';
+    }
+  });
+  const [actualVideoQuality, setActualVideoQuality] = useState<WatchDownloadQuality | null>(null);
+  const [streamStartOffsetSec, setStreamStartOffsetSec] = useState<number>(0);
+  const [backgroundPlayEnabled, setBackgroundPlayEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('nova_watch_bg_pip') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [personalizedMeta, setPersonalizedMeta] = useState<{
     personalized: boolean;
     topTopic: string | null;
   }>({ personalized: false, topTopic: null });
 
-  // Offline Downloads State (IndexedDB)
+  // Offline Downloads & App-Wide Persistent Download Snapshot
   const [offlineVideos, setOfflineVideos] = useState<OfflineWatchVideoMeta[]>([]);
   const [offlineLoaded, setOfflineLoaded] = useState<boolean>(false);
-  const [downloadingMap, setDownloadingMap] = useState<Record<string, number>>({});
-  const [exportingMap, setExportingMap] = useState<Record<string, boolean>>({});
+  const [downloadSnapshot, setDownloadSnapshot] = useState<WatchDownloadSnapshot>(() =>
+    getWatchDownloadSnapshot()
+  );
+  const downloadingMap = downloadSnapshot.downloadingMap;
+  const exportingMap = downloadSnapshot.exportingMap;
   const [offlineQuery, setOfflineQuery] = useState<string>('');
   const [useOfflinePlayback, setUseOfflinePlayback] = useState<boolean>(false);
   const [playbackTimeSec, setPlaybackTimeSec] = useState<number>(0);
   const [playbackDurationSec, setPlaybackDurationSec] = useState<number>(0);
-  const [videoEnded, setVideoEnded] = useState<boolean>(false);
-  const [hideEndCards, setHideEndCards] = useState<boolean>(false);
   const [offlinePlayerUrl, setOfflinePlayerUrl] = useState<string | null>(null);
   const [offlinePlayerMeta, setOfflinePlayerMeta] = useState<OfflineWatchVideoMeta | null>(null);
   const [selectedDownloadQuality, setSelectedDownloadQuality] = useState<WatchDownloadQuality>(() => {
@@ -334,40 +376,51 @@ export const WatchView: React.FC<WatchViewProps> = ({
     forceRefresh?: boolean;
   } | null>(null);
 
-  const iframeRef = useRef<HTMLIFrameElement>(null);
-  const ytPlayerRef = useRef<any>(null);
   const pendingSeekTimeRef = useRef<number | null>(null);
   const lastUiTimeSyncMsRef = useRef<number>(0);
   const playerStageRef = useRef<HTMLDivElement | null>(null);
   const speedControlsRef = useRef<HTMLDivElement | null>(null);
   const offlineVideoRef = useRef<HTMLVideoElement | null>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement | null>(null);
   const offlineUrlRef = useRef<string | null>(null);
   const useOfflinePlaybackRef = useRef<boolean>(false);
-  const speedRef = useRef<number>(1.0);
-  const muteAbove2xRef = useRef<boolean>(false);
+  const playerEngineRef = useRef<'native' | 'shielded'>('native');
+  const nativeLoadedRef = useRef<boolean>(false);
   const ytConnectedRef = useRef<boolean>(false);
   const confirmedYtRateRef = useRef<number | null>(null);
-  const lastAppliedYtRateRef = useRef<number | null>(null);
-  const lastRateSyncSentAtRef = useRef<number>(0);
-  const lastAppliedMuteRef = useRef<boolean | null>(null);
-  const turboSeekCountRef = useRef<number>(0);
+  const lastYtRateSyncAtRef = useRef<number>(0);
+  const ytLastSeekAtRef = useRef<number>(0);
+  const ytLastSeekTargetRef = useRef<number>(0);
+  const ytLastSeekOriginRef = useRef<number>(0);
+  const ytBufferingCooldownUntilRef = useRef<number>(0);
+  const ytTurboIdealTimeRef = useRef<number>(0);
+  const ytTurboLastTickAtRef = useRef<number>(0);
+  const speedRef = useRef<number>(1.0);
+  const muteAbove2xRef = useRef<boolean>(false);
+  const manualMuteRef = useRef<boolean>(false);
+  const backgroundPlayEnabledRef = useRef<boolean>(true);
+  const userPausedRef = useRef<boolean>(false);
   const playerTimeRef = useRef<number>(0);
-  const lastConfirmedYtTimeRef = useRef<number>(0);
   const playerDurationRef = useRef<number>(0);
-  const playerTimeUpdatedAtRef = useRef<number>(0);
-  const playerStateRef = useRef<number>(-1);
-  const lastSeekAtRef = useRef<number>(0);
-  const lastSeekOriginSecRef = useRef<number>(0);
-  const lastSeekTargetRef = useRef<number>(0);
-  const turboAnchorWallMsRef = useRef<number>(0);
-  const turboAnchorVideoSecRef = useRef<number>(0);
-  const bufferCooldownUntilMsRef = useRef<number>(0);
-  const bufferStartedAtMsRef = useRef<number>(0);
-  const lastObservedVideoSecRef = useRef<number>(0);
+  const streamStartOffsetRef = useRef<number>(0);
   const programmaticHtml5RateRef = useRef<boolean>(false);
+  const autoRetriedStreamRef = useRef<string>('');
+  const hudHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const gestureHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playerBrightnessRef = useRef<number>(80);
+  const playerVolumeRef = useRef<number>(100);
+  const suppressNextStageClickRef = useRef<boolean>(false);
+  const swipeGestureRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    rotateDeg: number;
+    side: 'brightness' | 'volume';
+    visualHeightPx: number;
+    startValue: number;
+    lockedAxis: 'pending' | 'vertical' | 'horizontal';
+  } | null>(null);
   const latestSearchReqRef = useRef<number>(0);
-  const downloadControllersRef = useRef<Record<string, AbortController>>({});
-  const exportControllersRef = useRef<Record<string, AbortController>>({});
 
   // Landscape rotation & auto-orientation fullscreen player state
   const [isRotatedLandscape, setIsRotatedLandscape] = useState(false);
@@ -399,6 +452,29 @@ export const WatchView: React.FC<WatchViewProps> = ({
   useEffect(() => {
     useOfflinePlaybackRef.current = useOfflinePlayback;
   }, [useOfflinePlayback]);
+
+  useEffect(() => {
+    playerEngineRef.current = playerEngine;
+  }, [playerEngine]);
+
+  const sendYtCommand = (func: string, args: unknown[] = []) => {
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(JSON.stringify({ event: 'command', func, args }), '*');
+    } catch {}
+  };
+
+  const sendYtListeningHandshake = () => {
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      win.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), '*');
+      for (const evt of ['onReady', 'onStateChange', 'onPlaybackRateChange', 'onPlaybackQualityChange', 'onError']) {
+        win.postMessage(JSON.stringify({ event: 'command', func: 'addEventListener', args: [evt] }), '*');
+      }
+    } catch {}
+  };
 
   const readCurrentOrientationState = () => {
     if (typeof window === 'undefined') {
@@ -437,7 +513,25 @@ export const WatchView: React.FC<WatchViewProps> = ({
   };
 
   useBackInterceptor(isRotatedLandscape, () => exitLandscapeMode(true));
+  useBackInterceptor(showWatchSettings, () => {
+    if (watchSettingsPage !== 'main') {
+      setWatchSettingsPage('main');
+    } else {
+      setShowWatchSettings(false);
+    }
+  });
   useBackInterceptor(Boolean(qualityPromptTarget), () => setQualityPromptTarget(null));
+
+  const openWatchSettingsMenu = (initialPage: 'main' | 'speed' | 'quality' = 'main') => {
+    setWatchSettingsPage(initialPage);
+    setShowWatchSettings(true);
+    setShowPlayerHud(true);
+  };
+
+  const closeWatchSettingsMenu = () => {
+    setShowWatchSettings(false);
+    setWatchSettingsPage('main');
+  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -645,75 +739,60 @@ export const WatchView: React.FC<WatchViewProps> = ({
     preferredRotateDeg: tiltLandscapeSide === 'right' ? -90 : 90
   });
 
-  const sendYouTubeCommand = (func: string, args: any[] = []) => {
-    try {
-      const ytPlayer = ytPlayerRef.current;
-      if (ytPlayer && typeof ytPlayer[func] === 'function') {
-        ytPlayer[func](...args);
-        return;
-      }
-    } catch {}
-    try {
-      const win = iframeRef.current?.contentWindow;
-      if (win) {
-        win.postMessage(JSON.stringify({ event: 'command', func, args, id: 1, channel: 'widget' }), '*');
-      }
-    } catch {}
+  const applyVideoVolumeAndBoostNow = (
+    vid: HTMLVideoElement | null,
+    rawPercent = playerVolumeRef.current,
+    effectiveMute?: boolean
+  ) => {
+    applyStudioAudioEnhancement(vid, rawPercent, { muted: effectiveMute });
   };
 
-  const initYouTubeListening = () => {
-    if (ytPlayerRef.current) return;
-    try {
-      const win = iframeRef.current?.contentWindow;
-      if (win) {
-        win.postMessage(JSON.stringify({ event: 'listening', id: 1, channel: 'widget' }), '*');
-        win.postMessage(JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onReady'], id: 1, channel: 'widget' }), '*');
-        win.postMessage(JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onStateChange'], id: 1, channel: 'widget' }), '*');
-        win.postMessage(JSON.stringify({ event: 'command', func: 'addEventListener', args: ['onPlaybackRateChange'], id: 1, channel: 'widget' }), '*');
-      }
-    } catch {}
-  };
-
-  const syncMuteForSpeed = (rawRate: number, shouldMute = muteAbove2xRef.current, force = false) => {
-    const activeMute = rawRate > 2.0 && shouldMute;
-    if (!force && lastAppliedMuteRef.current === activeMute) {
+  const syncMuteForSpeed = (rawRate: number, shouldMuteAbove2x = muteAbove2xRef.current) => {
+    const cfg = computeWatchAudioGainConfig(playerVolumeRef.current);
+    const effectiveMute =
+      manualMuteRef.current ||
+      cfg.clampedPercent <= 0 ||
+      (rawRate > 2.0 && shouldMuteAbove2x);
+    setIsMuted(effectiveMute);
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      sendYtCommand(effectiveMute ? 'mute' : 'unMute');
+      sendYtCommand('setVolume', [cfg.ytVolumePercent]);
       return;
     }
-    lastAppliedMuteRef.current = activeMute;
-    if (useOfflinePlaybackRef.current && offlineVideoRef.current) {
-      offlineVideoRef.current.muted = activeMute;
-      return;
-    }
-    sendYouTubeCommand(activeMute ? 'mute' : 'unMute');
+    applyVideoVolumeAndBoostNow(offlineVideoRef.current, cfg.clampedPercent, effectiveMute);
   };
 
-  const syncNativeRateToPlayer = (rawRate: number, ensurePlay = true, force = false) => {
-    const plan = computeWatchHybridSpeedPlan(rawRate);
-    if (plan.shouldPause) {
-      lastAppliedYtRateRef.current = 0;
-      sendYouTubeCommand('pauseVideo');
+  const applyWatchVolume = (rawPercent: number) => {
+    const cfg = computeWatchAudioGainConfig(rawPercent);
+    playerVolumeRef.current = cfg.clampedPercent;
+    setPlayerVolume(cfg.clampedPercent);
+    const shouldMute = cfg.clampedPercent === 0 || (speedRef.current > 2.0 && muteAbove2xRef.current);
+    manualMuteRef.current = cfg.clampedPercent === 0;
+    setIsMuted(shouldMute);
+
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      sendYtCommand('setVolume', [cfg.ytVolumePercent]);
+      sendYtCommand(shouldMute ? 'mute' : 'unMute');
       return;
     }
-
-    const isConfirmedMatch =
-      ytConnectedRef.current &&
-      typeof confirmedYtRateRef.current === 'number' &&
-      Math.abs(confirmedYtRateRef.current - plan.ytApiRate) <= 0.05;
-    const rateChanged = force || !isConfirmedMatch || lastAppliedYtRateRef.current !== plan.ytApiRate;
-    if (rateChanged) {
-      lastAppliedYtRateRef.current = plan.ytApiRate;
-      lastRateSyncSentAtRef.current = Date.now();
-      if (!ytConnectedRef.current) {
-        initYouTubeListening();
-      }
-      sendYouTubeCommand('setPlaybackRate', [plan.ytApiRate]);
-    }
-
-    if (ensurePlay && playerStateRef.current !== 1) {
-      sendYouTubeCommand('playVideo');
-    }
-    syncMuteForSpeed(rawRate, muteAbove2xRef.current, force);
+    applyVideoVolumeAndBoostNow(offlineVideoRef.current, cfg.clampedPercent, shouldMute);
   };
+
+  const showGestureOverlayHud = (type: 'brightness' | 'volume', value: number, autoHideAfterMs?: number) => {
+    if (gestureHideTimerRef.current) {
+      clearTimeout(gestureHideTimerRef.current);
+      gestureHideTimerRef.current = null;
+    }
+    setGestureOverlay({ type, value });
+    if (typeof autoHideAfterMs === 'number' && autoHideAfterMs > 0) {
+      gestureHideTimerRef.current = setTimeout(() => {
+        setGestureOverlay(null);
+        gestureHideTimerRef.current = null;
+      }, autoHideAfterMs);
+    }
+  };
+
+  const brightnessVisual = mapWatchBrightnessPercentToVisualStyle(playerBrightness);
 
   const enforceHtml5RateNow = (vid: HTMLVideoElement | null, desired = speedRef.current) => {
     if (!vid) return;
@@ -744,46 +823,42 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const applyWatchSpeed = (rawRate: number) => {
     const { requestedRate } = clampWatchPlaybackSpeed(rawRate);
     speedRef.current = requestedRate;
-    lastSeekAtRef.current = 0;
-    lastSeekOriginSecRef.current = 0;
-    lastSeekTargetRef.current = 0;
-    turboAnchorWallMsRef.current = 0;
-    turboAnchorVideoSecRef.current = 0;
-    bufferCooldownUntilMsRef.current = 0;
-    bufferStartedAtMsRef.current = 0;
     setPlaybackSpeed(requestedRate);
 
-    const activeHtml5Video = useOfflinePlaybackRef.current ? offlineVideoRef.current : null;
-
-    if (activeHtml5Video) {
-      try {
-        if (requestedRate <= 0.01) {
-          activeHtml5Video.pause();
-        } else {
-          enforceHtml5RateNow(activeHtml5Video, requestedRate);
-          activeHtml5Video.muted = requestedRate > 2.0 && muteAbove2xRef.current;
-          activeHtml5Video.play().catch(() => {});
-        }
-      } catch {}
-      return;
-    }
-
-    // If user already downloaded this video offline and asks for >2.0x (e.g. 4x), switch automatically to native <video> for lag-free 4x audio & video
-    if (requestedRate > 2.0 && offlineVideoIdSet.has(activeVideo.videoId)) {
-      const liveSec = playerTimeRef.current || lastConfirmedYtTimeRef.current || playbackTimeSec;
-      if (liveSec > 0.4) {
-        pendingSeekTimeRef.current = liveSec;
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      if (requestedRate <= 0.01) {
+        userPausedRef.current = true;
+        sendYtCommand('pauseVideo');
+        setIsPlayerPlaying(false);
+      } else {
+        userPausedRef.current = false;
+        const plan = computeWatchHybridSpeedPlan(requestedRate);
+        lastYtRateSyncAtRef.current = Date.now();
+        sendYtCommand('setPlaybackRate', [plan.ytApiRate]);
+        syncMuteForSpeed(requestedRate, muteAbove2xRef.current);
+        sendYtCommand('playVideo');
+        setIsPlayerPlaying(true);
+        ytTurboIdealTimeRef.current = playerTimeRef.current;
+        ytTurboLastTickAtRef.current = Date.now();
       }
-      loadOfflineBlobForVideo(activeVideo.videoId).then((ok) => {
-        if (ok) {
-          setUseOfflinePlayback(true);
-          onShowToast?.(`Switched to smooth native ${requestedRate}x offline player`, 'success');
-        }
-      });
       return;
     }
 
-    syncNativeRateToPlayer(requestedRate, true, true);
+    const vid = offlineVideoRef.current;
+    if (!vid) return;
+
+    try {
+      if (requestedRate <= 0.01) {
+        userPausedRef.current = true;
+        vid.pause();
+        setIsPlayerPlaying(false);
+      } else {
+        userPausedRef.current = false;
+        enforceHtml5RateNow(vid, requestedRate);
+        syncMuteForSpeed(requestedRate, muteAbove2xRef.current);
+        vid.play().then(() => setIsPlayerPlaying(true)).catch(() => {});
+      }
+    } catch {}
   };
 
   const getLocalWatchHistory = (): WatchHistoryEntry[] => {
@@ -856,34 +931,45 @@ export const WatchView: React.FC<WatchViewProps> = ({
     return true;
   };
 
+  const pauseWatchVideoForMusify = () => {
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      userPausedRef.current = true;
+      sendYtCommand('pauseVideo');
+      setIsPlayerPlaying(false);
+    } else if (offlineVideoRef.current && !offlineVideoRef.current.paused) {
+      userPausedRef.current = true;
+      offlineVideoRef.current.pause();
+      setIsPlayerPlaying(false);
+    }
+  };
+
   const openVideoInPlayer = async (item: YouTubeVideoItem, forceOffline = false) => {
+    setMusifyExternalPauseTick((t) => t + 1);
     setActiveVideo(item);
     setViewMode('player');
-    setEmbedRestricted(false);
-    setPlaybackTimeSec(0);
-    setPlaybackDurationSec(0);
-    setVideoEnded(false);
-    setHideEndCards(false);
-    pendingSeekTimeRef.current = null;
-    playerTimeRef.current = 0;
-    lastConfirmedYtTimeRef.current = 0;
-    playerDurationRef.current = 0;
-    turboSeekCountRef.current = 0;
+    setStreamError(false);
+    setStreamRetryTick(0);
+    nativeLoadedRef.current = false;
+    setPlayerEngine('native');
+    playerEngineRef.current = 'native';
     ytConnectedRef.current = false;
     confirmedYtRateRef.current = null;
     setConfirmedYtRate(null);
-    lastAppliedYtRateRef.current = null;
-    lastRateSyncSentAtRef.current = 0;
-    lastAppliedMuteRef.current = null;
-    speedControlsRef.current?.setAttribute('data-turbo-seeks', '0');
-    lastSeekAtRef.current = 0;
-    lastSeekOriginSecRef.current = 0;
-    lastSeekTargetRef.current = 0;
-    turboAnchorWallMsRef.current = 0;
-    turboAnchorVideoSecRef.current = 0;
-    bufferCooldownUntilMsRef.current = 0;
-    bufferStartedAtMsRef.current = 0;
-    lastObservedVideoSecRef.current = 0;
+    setYtStartAnchorSec(0);
+    setYtReloadNonce(0);
+    setPlayerBuffering(true);
+    setShowWatchSettings(false);
+    setShowPlayerHud(true);
+    setPlaybackTimeSec(0);
+    setPlaybackDurationSec(parseWatchLengthToSeconds(item.lengthText));
+    setActualVideoQuality(null);
+    setStreamStartOffsetSec(0);
+    streamStartOffsetRef.current = 0;
+    pendingSeekTimeRef.current = null;
+    playerTimeRef.current = 0;
+    playerDurationRef.current = parseWatchLengthToSeconds(item.lengthText);
+    autoRetriedStreamRef.current = '';
+    userPausedRef.current = speedRef.current <= 0.01;
 
     const isDownloaded = offlineVideos.some((v) => v.videoId === item.videoId);
     if (forceOffline || (!effectiveOnline && isDownloaded)) {
@@ -911,36 +997,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
   const handleCancelDownload = (videoId: string, title?: string) => {
     if (!videoId) return;
-    const dlCtrl = downloadControllersRef.current[videoId];
-    if (dlCtrl) {
-      try {
-        dlCtrl.abort();
-      } catch {}
-      delete downloadControllersRef.current[videoId];
-    }
-    const expCtrl = exportControllersRef.current[videoId];
-    if (expCtrl) {
-      try {
-        expCtrl.abort();
-      } catch {}
-      delete exportControllersRef.current[videoId];
-    }
-    setDownloadingMap((prev) => {
-      if (prev[videoId] === undefined) return prev;
-      const next = { ...prev };
-      delete next[videoId];
-      return next;
-    });
-    setExportingMap((prev) => {
-      if (!prev[videoId]) return prev;
-      const next = { ...prev };
-      delete next[videoId];
-      return next;
-    });
-    onShowToast?.(
-      title ? `Download stopped for "${title}".` : 'Download stopped.',
-      'info'
-    );
+    cancelWatchDownloadJob(videoId, title, onShowToast);
   };
 
   const openDownloadQualityPrompt = (
@@ -949,11 +1006,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
     forceRefresh = false
   ) => {
     if (!item?.videoId) return;
-    if (downloadingMap[item.videoId] !== undefined || downloadControllersRef.current[item.videoId]) {
-      handleCancelDownload(item.videoId, item.title);
-      return;
-    }
-    if (mode === 'export' && (exportingMap[item.videoId] || exportControllersRef.current[item.videoId])) {
+    if (isWatchDownloadActive(item.videoId)) {
       handleCancelDownload(item.videoId, item.title);
       return;
     }
@@ -997,136 +1050,18 @@ export const WatchView: React.FC<WatchViewProps> = ({
     chosenQuality: WatchDownloadQuality = selectedDownloadQuality
   ): Promise<OfflineWatchVideoMeta | null> => {
     if (!item?.videoId) return null;
-    if (downloadingMap[item.videoId] !== undefined || downloadControllersRef.current[item.videoId]) {
-      return null;
-    }
-
-    const safeQuality = normalizeWatchDownloadQuality(chosenQuality, '720p');
-    const alreadySaved = offlineVideos.find((v) => v.videoId === item.videoId);
-    if (
-      alreadySaved &&
-      !forceRefresh &&
-      isVerifiedOfflineWatchRecord(alreadySaved) &&
-      (!alreadySaved.quality || alreadySaved.quality === safeQuality)
-    ) {
-      onShowToast?.(`"${item.title}" is already saved for offline access.`, 'info');
-      return alreadySaved;
-    }
-
     if (!effectiveOnline) {
       onShowToast?.('You are offline. Connect to download new videos.', 'error');
       return null;
     }
-
-    const controller = new AbortController();
-    downloadControllersRef.current[item.videoId] = controller;
-    setDownloadingMap((prev) => ({ ...prev, [item.videoId]: 5 }));
-    try {
-      const thumbCandidate = item.thumb || `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
-      const [dlResult, thumbDataUrl] = await Promise.all([
-        api.downloadWatchVideo(
-          item,
-          (pct) => {
-            if (!controller.signal.aborted) {
-              setDownloadingMap((prev) => ({ ...prev, [item.videoId]: pct }));
-            }
-          },
-          controller.signal,
-          safeQuality
-        ),
-        fetchImageAsDataUrl(thumbCandidate)
-      ]);
-
-      if (controller.signal.aborted) {
-        return null;
-      }
-
-      if (dlResult.source !== 'youtube-direct' || dlResult.blob.size <= 16384) {
-        throw new Error('Only authentic original video streams can be saved for offline playback.');
-      }
-
-      const finalQuality = dlResult.quality || safeQuality;
-      try {
-        const savedMeta = await saveOfflineWatchVideo({
-          videoId: item.videoId,
-          title: item.title,
-          channel: item.channel,
-          viewCountText: item.viewCountText,
-          publishedTimeText: item.publishedTimeText,
-          lengthText: item.lengthText,
-          isShort: Boolean(item.isShort),
-          thumb: thumbCandidate,
-          thumbDataUrl: thumbDataUrl || undefined,
-          mimeType: dlResult.blob.type || 'video/mp4',
-          sizeBytes: dlResult.blob.size,
-          downloadSource: dlResult.source,
-          quality: finalQuality,
-          packVersion: dlResult.packVersion,
-          durationSeconds: dlResult.durationSeconds,
-          downloadedAt: Date.now(),
-          videoBlob: dlResult.blob
-        });
-
-        setOfflineVideos((prev) => mergeOfflineWatchRecord(prev, savedMeta));
-        onShowToast?.(
-          `Saved "${item.title}" (${finalQuality} · ${formatOfflineFileSize(savedMeta.sizeBytes)}) for offline viewing!`,
-          'success'
-        );
-        return savedMeta;
-      } catch (storageErr: any) {
-        if (controller.signal.aborted) {
-          return null;
-        }
-        // If browser IndexedDB quota is tight on mobile, trigger direct .mp4 device download from the fetched verified blob
-        const blobUrl = URL.createObjectURL(dlResult.blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = sanitizeOfflineVideoFilename(item.title, item.videoId);
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
-        onShowToast?.(
-          `Downloaded "${item.title}" (${finalQuality}) to your device Downloads folder!`,
-          'success'
-        );
-        return {
-          videoId: item.videoId,
-          title: item.title,
-          channel: item.channel,
-          viewCountText: item.viewCountText,
-          publishedTimeText: item.publishedTimeText,
-          lengthText: item.lengthText,
-          isShort: Boolean(item.isShort),
-          thumb: thumbCandidate,
-          thumbDataUrl: thumbDataUrl || undefined,
-          mimeType: dlResult.blob.type || 'video/mp4',
-          sizeBytes: dlResult.blob.size,
-          downloadSource: dlResult.source,
-          quality: finalQuality,
-          packVersion: dlResult.packVersion,
-          durationSeconds: dlResult.durationSeconds,
-          downloadedAt: Date.now()
-        };
-      }
-    } catch (err: any) {
-      if (controller.signal.aborted || err?.name === 'AbortError') {
-        return null;
-      }
-      onShowToast?.(err?.message || 'Could not download video right now.', 'error');
-      return null;
-    } finally {
-      if (downloadControllersRef.current[item.videoId] === controller) {
-        delete downloadControllersRef.current[item.videoId];
-      }
-      setDownloadingMap((prev) => {
-        if (prev[item.videoId] === undefined) return prev;
-        const next = { ...prev };
-        delete next[item.videoId];
-        return next;
-      });
-    }
+    const alreadySaved = offlineVideos.find((v) => v.videoId === item.videoId) || null;
+    return startWatchOfflineDownload({
+      item,
+      quality: normalizeWatchDownloadQuality(chosenQuality, '720p'),
+      forceRefresh,
+      existingSaved: alreadySaved,
+      onToast: onShowToast
+    });
   };
 
   const handleExportVideoFile = async (
@@ -1134,141 +1069,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
     chosenQuality?: WatchDownloadQuality
   ) => {
     if (!item?.videoId) return;
-    if (exportControllersRef.current[item.videoId] || exportingMap[item.videoId]) {
+    if (isWatchDownloadActive(item.videoId)) {
       handleCancelDownload(item.videoId, item.title);
       return;
     }
-
-    const explicitQuality = chosenQuality
+    const exportQuality = chosenQuality
       ? normalizeWatchDownloadQuality(chosenQuality, selectedDownloadQuality)
-      : undefined;
-    const exportQuality = explicitQuality || selectedDownloadQuality;
-    const targetName = sanitizeOfflineVideoFilename(item.title, item.videoId);
-    const serverDownloadUrl = api.getWatchDownloadUrl(item, exportQuality);
-    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-    const preferDirectServer =
-      effectiveOnline &&
-      shouldUseDirectServerDownload({ url: serverDownloadUrl, userAgent: ua, isVideo: true });
-
-    const controller = new AbortController();
-    exportControllersRef.current[item.videoId] = controller;
-    setExportingMap((prev) => ({ ...prev, [item.videoId]: true }));
-
-    try {
-      const existingRec = await getOfflineWatchVideoRecord(item.videoId);
-      if (controller.signal.aborted) return;
-
-      const qualityMatchesExisting =
-        !explicitQuality || !existingRec?.quality || existingRec.quality === explicitQuality || !effectiveOnline;
-      const hasValidBlob = Boolean(
-        existingRec?.videoBlob && isVerifiedOfflineWatchRecord(existingRec) && qualityMatchesExisting
-      );
-
-      // On Android WebView / iOS / mobile browsers, fetch via chunked pipeline and save verified .mp4 attachment
-      if (preferDirectServer && !hasValidBlob) {
-        onShowToast?.(`Preparing ${targetName} (${exportQuality}) download...`, 'info');
-        const dlResult = await api.downloadWatchVideo(
-          toYouTubeVideoItem(item as OfflineWatchVideoMeta),
-          (pct) => {
-            if (!controller.signal.aborted) {
-              setDownloadingMap((prev) => ({ ...prev, [item.videoId]: pct }));
-            }
-          },
-          controller.signal,
-          exportQuality
-        );
-        if (controller.signal.aborted) return;
-        if (dlResult.source !== 'youtube-direct' || dlResult.blob.size <= 16384) {
-          throw new Error('Only authentic original video streams can be exported.');
-        }
-
-        const blobUrl = URL.createObjectURL(dlResult.blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = targetName;
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
-        onShowToast?.(`Downloaded ${targetName} (${dlResult.quality || exportQuality})`, 'success');
-        return;
-      }
-
-      if (preferDirectServer && hasValidBlob && existingRec?.videoBlob) {
-        const blobUrl = URL.createObjectURL(existingRec.videoBlob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = targetName;
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
-        onShowToast?.(
-          `Downloaded ${targetName}${existingRec.quality ? ` (${existingRec.quality})` : ''}`,
-          'success'
-        );
-        return;
-      }
-
-      let rec = existingRec;
-      if (!rec || !hasValidBlob) {
-        const saved = await handleDownloadVideo(
-          toYouTubeVideoItem(item as OfflineWatchVideoMeta),
-          true,
-          exportQuality
-        );
-        if (controller.signal.aborted || !saved) return;
-        rec = await getOfflineWatchVideoRecord(item.videoId);
-      }
-      if (controller.signal.aborted) return;
-
-      if (!rec?.videoBlob || !isVerifiedOfflineWatchRecord(rec)) {
-        onShowToast?.('Verified video file is unavailable for export.', 'error');
-        return;
-      }
-      const blobUrl = URL.createObjectURL(rec.videoBlob);
-      const a = document.createElement('a');
-      a.href = blobUrl;
-      a.download = sanitizeOfflineVideoFilename(rec.title, rec.videoId);
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
-      onShowToast?.(
-        `Exported ${sanitizeOfflineVideoFilename(rec.title, rec.videoId)}${rec.quality ? ` (${rec.quality})` : ''}`,
-        'success'
-      );
-    } catch (err: any) {
-      if (controller.signal.aborted || err?.name === 'AbortError') {
-        return;
-      }
-      if (err?.status >= 400 && err?.status < 500) {
-        onShowToast?.(err.message || 'Direct download is blocked for this video right now.', 'error');
-        return;
-      }
-      onShowToast?.(err?.message || 'Failed to export MP4 file.', 'error');
-    } finally {
-      if (exportControllersRef.current[item.videoId] === controller) {
-        delete exportControllersRef.current[item.videoId];
-      }
-      setExportingMap((prev) => {
-        if (!prev[item.videoId]) return prev;
-        const next = { ...prev };
-        delete next[item.videoId];
-        return next;
-      });
-      if (!downloadControllersRef.current[item.videoId]) {
-        setDownloadingMap((prev) => {
-          if (prev[item.videoId] === undefined) return prev;
-          const next = { ...prev };
-          delete next[item.videoId];
-          return next;
-        });
-      }
-    }
+      : selectedDownloadQuality;
+    await startWatchExportDownload({
+      item,
+      quality: exportQuality,
+      isOnline: effectiveOnline,
+      onToast: onShowToast
+    });
   };
 
   const handleDeleteOfflineVideo = async (videoId: string) => {
@@ -1302,13 +1115,22 @@ export const WatchView: React.FC<WatchViewProps> = ({
     }
   };
 
-  // Load saved offline videos from IndexedDB (purging any unverified audio-substituted packs) and listen for connectivity changes
+  // Load saved offline videos, subscribe to app-wide download manager, and listen for connectivity
   useEffect(() => {
     let mounted = true;
     purgeUnverifiedOfflineWatchVideos().then(({ verified }) => {
       if (!mounted) return;
       setOfflineVideos(verified);
       setOfflineLoaded(true);
+    });
+
+    registerWatchDownloadToast(onShowToast || null);
+    const unsubDownloads = subscribeWatchDownloads((snap) => {
+      if (mounted) setDownloadSnapshot(snap);
+    });
+    const unsubSaved = subscribeWatchSavedOffline((savedMeta) => {
+      if (!mounted) return;
+      setOfflineVideos((prev) => mergeOfflineWatchRecord(prev, savedMeta));
     });
 
     const onOnline = () => setLocalOnline(true);
@@ -1318,20 +1140,16 @@ export const WatchView: React.FC<WatchViewProps> = ({
 
     return () => {
       mounted = false;
+      unsubDownloads();
+      unsubSaved();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
-      for (const ctrl of Object.values(downloadControllersRef.current) as AbortController[]) {
-        try {
-          ctrl.abort();
-        } catch {}
+      if (hudHideTimerRef.current) {
+        clearTimeout(hudHideTimerRef.current);
       }
-      downloadControllersRef.current = {};
-      for (const ctrl of Object.values(exportControllersRef.current) as AbortController[]) {
-        try {
-          ctrl.abort();
-        } catch {}
+      if (gestureHideTimerRef.current) {
+        clearTimeout(gestureHideTimerRef.current);
       }
-      exportControllersRef.current = {};
       if (offlineUrlRef.current) {
         try {
           URL.revokeObjectURL(offlineUrlRef.current);
@@ -1339,6 +1157,18 @@ export const WatchView: React.FC<WatchViewProps> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    registerWatchDownloadToast(onShowToast || null);
+  }, [onShowToast]);
+
+  useEffect(() => {
+    backgroundPlayEnabledRef.current = backgroundPlayEnabled;
+  }, [backgroundPlayEnabled]);
+
+  useEffect(() => {
+    muteAbove2xRef.current = muteAbove2x;
+  }, [muteAbove2x]);
 
   // Automatically surface Offline Downloads when connection drops
   useEffect(() => {
@@ -1357,421 +1187,299 @@ export const WatchView: React.FC<WatchViewProps> = ({
     }
   }, [effectiveOnline, offlineVideos.length]);
 
-  // Listen to YouTube postMessage delivery & state telemetry
   useEffect(() => {
-    const handleYtStateTransition = (nextState: number, prevState: number, now: number) => {
-      const activeCadence = computeSmoothTurboCadence(speedRef.current);
-      if (nextState === 3) {
-        if (bufferStartedAtMsRef.current === 0) {
-          bufferStartedAtMsRef.current = now;
-        } else if (now - bufferStartedAtMsRef.current >= 4500) {
-          // Only clear anchor on a long network stall; brief DASH seek buffering preserves progress
-          turboAnchorWallMsRef.current = 0;
-          bufferCooldownUntilMsRef.current = now + activeCadence.bufferCooldownMs;
-        }
-        return;
-      }
-      if (nextState !== 1) {
-        bufferStartedAtMsRef.current = 0;
-        turboAnchorWallMsRef.current = 0;
-        return;
-      }
+    streamStartOffsetRef.current = streamStartOffsetSec;
+  }, [streamStartOffsetSec]);
 
-      if (bufferStartedAtMsRef.current > 0) {
-        const bufferedMs = Math.max(0, now - bufferStartedAtMsRef.current);
-        bufferStartedAtMsRef.current = 0;
-        if (turboAnchorWallMsRef.current > 0 && bufferedMs < 4500) {
-          // Compensate normal buffer pause so drift stays smooth without wiping progress
-          turboAnchorWallMsRef.current += Math.round(bufferedMs * 0.65);
-        }
-        if (bufferedMs >= 3000) {
-          bufferCooldownUntilMsRef.current = now + activeCadence.bufferCooldownMs;
-        }
-      }
+  const activeStreamUrl = useMemo(() => {
+    if (useOfflinePlayback && offlinePlayerUrl) {
+      return offlinePlayerUrl;
+    }
+    if (!effectiveOnline || !activeVideo?.videoId) return '';
+    if (isEmbedOnlyVideoId(activeVideo.videoId) && activeVideo.embedUrl) return '';
+    const base = api.getWatchStreamUrl(activeVideo, streamQuality, streamStartOffsetSec);
+    return streamRetryTick > 0
+      ? `${base}${base.includes('?') ? '&' : '?'}retry=${streamRetryTick}`
+      : base;
+  }, [
+    useOfflinePlayback,
+    offlinePlayerUrl,
+    effectiveOnline,
+    activeVideo?.videoId,
+    activeVideo?.title,
+    activeVideo?.channel,
+    activeVideo?.isShort,
+    activeVideo?.thumb,
+    streamQuality,
+    streamStartOffsetSec,
+    streamRetryTick
+  ]);
 
-      if (prevState !== 1) {
-        const plan = computeWatchHybridSpeedPlan(speedRef.current);
-        const rateMismatch =
-          !plan.shouldPause &&
-          (confirmedYtRateRef.current === null || Math.abs(confirmedYtRateRef.current - plan.ytApiRate) > 0.05);
-        if (rateMismatch) {
-          lastAppliedYtRateRef.current = null;
-          syncNativeRateToPlayer(speedRef.current, false, true);
-        }
-      }
-    };
-
-    const handleMessage = (ev: MessageEvent) => {
-      if (!ev?.data) return;
-      let msg: any = ev.data;
-      if (typeof msg === 'string') {
-        try {
-          msg = JSON.parse(msg);
-        } catch {
+  const handleTogglePlayPause = () => {
+    resumeSharedBoostAudioContext();
+    setShowPlayerHud(true);
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      if (isPlayerPlaying) {
+        userPausedRef.current = true;
+        sendYtCommand('pauseVideo');
+        setIsPlayerPlaying(false);
+      } else {
+        setMusifyExternalPauseTick((t) => t + 1);
+        userPausedRef.current = false;
+        if (speedRef.current <= 0.01) {
+          applyWatchSpeed(1.0);
           return;
         }
+        const plan = computeWatchHybridSpeedPlan(speedRef.current);
+        sendYtCommand('setPlaybackRate', [plan.ytApiRate]);
+        sendYtCommand('playVideo');
+        setIsPlayerPlaying(true);
+        ytTurboIdealTimeRef.current = playerTimeRef.current;
+        ytTurboLastTickAtRef.current = Date.now();
       }
-      if (!msg || typeof msg !== 'object') return;
-
-      if (
-        msg.event === 'infoDelivery' ||
-        msg.event === 'initialDelivery' ||
-        msg.event === 'apiInfoDelivery' ||
-        msg.event === 'onReady' ||
-        msg.event === 'onStateChange' ||
-        msg.event === 'onPlaybackRateChange'
-      ) {
-        ytConnectedRef.current = true;
-      }
-
-      if ((msg.event === 'infoDelivery' || msg.event === 'initialDelivery' || msg.event === 'apiInfoDelivery') && msg.info) {
-        const now = Date.now();
-        const activePlan = computeWatchHybridSpeedPlan(speedRef.current);
-        const activeCadence = computeSmoothTurboCadence(activePlan.requestedRate);
-        if (typeof msg.info.currentTime === 'number' && Number.isFinite(msg.info.currentTime)) {
-          const inBriefSeekGuard =
-            lastSeekAtRef.current > 0 &&
-            now - lastSeekAtRef.current < activeCadence.seekGuardMs &&
-            msg.info.currentTime < lastSeekTargetRef.current - 0.5;
-          if (!inBriefSeekGuard) {
-            const prevObserved = lastObservedVideoSecRef.current;
-            const justSought = lastSeekAtRef.current > 0 && now - lastSeekAtRef.current < 1800;
-            if (!justSought && prevObserved > 0 && Math.abs(msg.info.currentTime - prevObserved) > 4.5) {
-              turboAnchorWallMsRef.current = now;
-              turboAnchorVideoSecRef.current = msg.info.currentTime;
-            }
-            lastObservedVideoSecRef.current = msg.info.currentTime;
-            lastConfirmedYtTimeRef.current = msg.info.currentTime;
-            playerTimeRef.current = msg.info.currentTime;
-            playerTimeUpdatedAtRef.current = now;
-            if (now - lastUiTimeSyncMsRef.current >= 900) {
-              lastUiTimeSyncMsRef.current = now;
-              setPlaybackTimeSec(msg.info.currentTime);
-            }
-          }
-        }
-        if (typeof msg.info.duration === 'number' && Number.isFinite(msg.info.duration) && msg.info.duration > 0) {
-          playerDurationRef.current = msg.info.duration;
-          setPlaybackDurationSec((prev) => (Math.abs(prev - msg.info.duration) > 0.5 ? msg.info.duration : prev));
-        }
-        if (typeof msg.info.playbackRate === 'number' && Number.isFinite(msg.info.playbackRate)) {
-          confirmedYtRateRef.current = msg.info.playbackRate;
-          setConfirmedYtRate((prev) => (prev === msg.info.playbackRate ? prev : msg.info.playbackRate));
-          const rateCheck = shouldReapplyWatchNativeRate({
-            desiredSpeed: speedRef.current,
-            reportedNativeRate: msg.info.playbackRate,
-            isPlaying: playerStateRef.current === 1
-          });
-          if (rateCheck.shouldApply && now - lastRateSyncSentAtRef.current >= 300) {
-            lastAppliedYtRateRef.current = null;
-            syncNativeRateToPlayer(speedRef.current, false, true);
-          }
-        }
-        if (typeof msg.info.playerState === 'number') {
-          const prevState = playerStateRef.current;
-          playerStateRef.current = msg.info.playerState;
-          const nextPlaying = msg.info.playerState === 1;
-          setIsPlayerPlaying((prev) => (prev === nextPlaying ? prev : nextPlaying));
-          if (msg.info.playerState === 0) {
-            setVideoEnded(true);
-            setPlaybackTimeSec(playerDurationRef.current || playerTimeRef.current);
-          } else if (msg.info.playerState === 1) {
-            setVideoEnded(false);
-          }
-          handleYtStateTransition(msg.info.playerState, prevState, now);
-        }
-      } else if (msg.event === 'onPlaybackRateChange' && typeof msg.info === 'number') {
-        const now = Date.now();
-        confirmedYtRateRef.current = msg.info;
-        setConfirmedYtRate((prev) => (prev === msg.info ? prev : msg.info));
-        const rateCheck = shouldReapplyWatchNativeRate({
-          desiredSpeed: speedRef.current,
-          reportedNativeRate: msg.info,
-          isPlaying: playerStateRef.current === 1
-        });
-        if (rateCheck.shouldApply && now - lastRateSyncSentAtRef.current >= 300) {
-          lastAppliedYtRateRef.current = null;
-          syncNativeRateToPlayer(speedRef.current, false, true);
-        }
-      } else if (msg.event === 'onReady') {
-        initYouTubeListening();
-        if (pendingSeekTimeRef.current !== null && pendingSeekTimeRef.current > 0.4) {
-          const target = pendingSeekTimeRef.current;
-          pendingSeekTimeRef.current = null;
-          sendYouTubeCommand('seekTo', [target, true]);
-        }
-        syncNativeRateToPlayer(speedRef.current, speedRef.current > 0, true);
-      } else if (msg.event === 'onStateChange' && typeof msg.info === 'number') {
-        const now = Date.now();
-        const prevState = playerStateRef.current;
-        playerStateRef.current = msg.info;
-        const nextPlaying = msg.info === 1;
-        setIsPlayerPlaying((prev) => (prev === nextPlaying ? prev : nextPlaying));
-        if (msg.info === 0) {
-          setVideoEnded(true);
-          setPlaybackTimeSec(playerDurationRef.current || playerTimeRef.current);
-        } else if (msg.info === 1) {
-          setVideoEnded(false);
-        }
-        handleYtStateTransition(msg.info, prevState, now);
-      } else if (msg.event === 'onError') {
-        const code = Number(msg.info);
-        if (code === 100 || code === 101 || code === 150 || code === 152 || code === 153) {
-          setEmbedRestricted(true);
-        }
-      }
-    };
-    window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, []);
-
-  // Re-enforce chosen playback speed whenever user leaves NOVA (or switches apps) and returns
-  useEffect(() => {
-    if (viewMode !== 'player' || typeof window === 'undefined') return;
-    const resumeTimers: number[] = [];
-    const clearResumeTimers = () => {
-      while (resumeTimers.length > 0) {
-        const t = resumeTimers.pop();
-        if (t !== undefined) window.clearTimeout(t);
-      }
-    };
-
-    const reenforceSpeedAfterResume = () => {
-      const desired = speedRef.current;
-      // Clear cached native rate & turbo wall anchor so return from background always resyncs cleanly
-      lastAppliedYtRateRef.current = null;
-      confirmedYtRateRef.current = null;
-      lastRateSyncSentAtRef.current = 0;
-      turboAnchorWallMsRef.current = 0;
-      bufferStartedAtMsRef.current = 0;
-
-      if (useOfflinePlaybackRef.current) {
-        enforceHtml5RateNow(offlineVideoRef.current, desired);
-        clearResumeTimers();
-        resumeTimers.push(window.setTimeout(() => enforceHtml5RateNow(offlineVideoRef.current, speedRef.current), 250));
-        resumeTimers.push(window.setTimeout(() => enforceHtml5RateNow(offlineVideoRef.current, speedRef.current), 800));
-        return;
-      }
-
-      const applyYtNow = () => {
-        if (useOfflinePlaybackRef.current) return;
-        initYouTubeListening();
-        syncNativeRateToPlayer(speedRef.current, false, true);
-      };
-      applyYtNow();
-      clearResumeTimers();
-      resumeTimers.push(window.setTimeout(applyYtNow, 250));
-      resumeTimers.push(window.setTimeout(applyYtNow, 800));
-    };
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        lastAppliedYtRateRef.current = null;
-        confirmedYtRateRef.current = null;
-        turboAnchorWallMsRef.current = 0;
-        clearResumeTimers();
-      } else if (document.visibilityState === 'visible') {
-        reenforceSpeedAfterResume();
-      }
-    };
-
-    const onFocusOrPageShow = () => {
-      if (document.visibilityState === 'visible') {
-        reenforceSpeedAfterResume();
-      }
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    window.addEventListener('focus', onFocusOrPageShow);
-    window.addEventListener('pageshow', onFocusOrPageShow);
-    return () => {
-      clearResumeTimers();
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-      window.removeEventListener('focus', onFocusOrPageShow);
-      window.removeEventListener('pageshow', onFocusOrPageShow);
-    };
-  }, [viewMode, activeVideo.videoId]);
-
-  // Reset tracking whenever player opens or switches videos
-  useEffect(() => {
-    ytPlayerRef.current = null;
-    playerTimeRef.current = 0;
-    lastConfirmedYtTimeRef.current = 0;
-    playerDurationRef.current = 0;
-    playerTimeUpdatedAtRef.current = Date.now();
-    playerStateRef.current = -1;
-    lastSeekAtRef.current = 0;
-    lastSeekOriginSecRef.current = 0;
-    lastSeekTargetRef.current = 0;
-    turboAnchorWallMsRef.current = 0;
-    turboAnchorVideoSecRef.current = 0;
-    bufferCooldownUntilMsRef.current = 0;
-    bufferStartedAtMsRef.current = 0;
-    lastObservedVideoSecRef.current = 0;
-    ytConnectedRef.current = false;
-    confirmedYtRateRef.current = null;
-    setConfirmedYtRate(null);
-    lastAppliedYtRateRef.current = null;
-    lastRateSyncSentAtRef.current = 0;
-    lastAppliedMuteRef.current = null;
-    turboSeekCountRef.current = 0;
-    speedControlsRef.current?.setAttribute('data-turbo-seeks', '0');
-    setIsPlayerPlaying(false);
-    setEmbedRestricted(false);
-  }, [viewMode, activeVideo.videoId, useOfflinePlayback]);
-
-  // Attach official YouTube IFrame API controller (YT.Player) to the online iframe for rock-solid getCurrentTime/setPlaybackRate/seekTo
-  useEffect(() => {
-    if (viewMode !== 'player' || useOfflinePlayback || !effectiveOnline || !activeVideo.videoId) {
-      ytPlayerRef.current = null;
       return;
     }
-    let disposed = false;
-    let boundPlayer: any = null;
 
-    loadYouTubeIframeApi().then((YT) => {
-      if (disposed || !YT?.Player || !iframeRef.current) return;
+    const vid = offlineVideoRef.current;
+    if (!vid) return;
+    if (vid.paused) {
+      setMusifyExternalPauseTick((t) => t + 1);
+      userPausedRef.current = false;
+      if (speedRef.current <= 0.01) {
+        applyWatchSpeed(1.0);
+        return;
+      }
+      enforceHtml5RateNow(vid, speedRef.current);
+      vid.play().then(() => setIsPlayerPlaying(true)).catch(() => {});
+    } else {
+      userPausedRef.current = true;
+      vid.pause();
+      setIsPlayerPlaying(false);
+    }
+  };
+
+  const handleSeekToAbsolute = (targetSec: number) => {
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      const expectedDur =
+        playerDurationRef.current || parseWatchLengthToSeconds(activeVideo?.lengthText);
+      const safeSec = Math.max(
+        0,
+        expectedDur > 0 ? Math.min(expectedDur - 0.5, targetSec) : targetSec
+      );
+      ytLastSeekAtRef.current = Date.now();
+      ytLastSeekTargetRef.current = safeSec;
+      ytLastSeekOriginRef.current = playerTimeRef.current;
+      ytTurboIdealTimeRef.current = safeSec;
+      ytTurboLastTickAtRef.current = Date.now();
+      playerTimeRef.current = safeSec;
+      setPlaybackTimeSec(safeSec);
+      sendYtCommand('seekTo', [safeSec, true]);
+      return;
+    }
+
+    const vid = offlineVideoRef.current;
+    if (!vid) return;
+    const expectedDur =
+      Number.isFinite(vid.duration) && vid.duration > 0
+        ? vid.duration
+        : playerDurationRef.current || parseWatchLengthToSeconds(activeVideo?.lengthText);
+    const safeSec = Math.max(0, expectedDur > 0 ? Math.min(expectedDur - 0.1, targetSec) : targetSec);
+    const offset = streamStartOffsetRef.current;
+    if (!useOfflinePlayback && !Number.isFinite(vid.duration)) {
+      const localTarget = safeSec - offset;
+      let canSeekBuffered = false;
       try {
-        boundPlayer = new YT.Player(iframeRef.current, {
-          events: {
-            onReady: (ev: any) => {
-              if (disposed) return;
-              const p = ev?.target || boundPlayer;
-              ytPlayerRef.current = p;
-              ytConnectedRef.current = true;
-              try {
-                const dur = p?.getDuration?.();
-                if (typeof dur === 'number' && Number.isFinite(dur) && dur > 0) {
-                  playerDurationRef.current = dur;
-                  setPlaybackDurationSec(dur);
-                }
-                const st = p?.getPlayerState?.();
-                if (typeof st === 'number' && st >= -1) {
-                  playerStateRef.current = st;
-                  setIsPlayerPlaying(st === 1);
-                }
-              } catch {}
-              if (pendingSeekTimeRef.current !== null && pendingSeekTimeRef.current > 0.4) {
-                const target = pendingSeekTimeRef.current;
-                pendingSeekTimeRef.current = null;
-                try {
-                  p?.seekTo?.(target, true);
-                } catch {}
-              }
-              syncNativeRateToPlayer(speedRef.current, speedRef.current > 0, true);
-            },
-            onStateChange: (ev: any) => {
-              if (disposed || typeof ev?.data !== 'number') return;
-              const now = Date.now();
-              ytConnectedRef.current = true;
-              const nextState = ev.data;
-              const prevState = playerStateRef.current;
-              playerStateRef.current = nextState;
-              setIsPlayerPlaying(nextState === 1);
-              if (nextState === 0) {
-                setVideoEnded(true);
-                bufferStartedAtMsRef.current = 0;
-                turboAnchorWallMsRef.current = 0;
-              } else if (nextState === 3) {
-                if (bufferStartedAtMsRef.current === 0) {
-                  bufferStartedAtMsRef.current = now;
-                } else if (now - bufferStartedAtMsRef.current >= 4500) {
-                  turboAnchorWallMsRef.current = 0;
-                  bufferCooldownUntilMsRef.current = now + computeSmoothTurboCadence(speedRef.current).bufferCooldownMs;
-                }
-              } else if (nextState !== 1) {
-                bufferStartedAtMsRef.current = 0;
-                turboAnchorWallMsRef.current = 0;
-              } else {
-                setVideoEnded(false);
-                if (bufferStartedAtMsRef.current > 0) {
-                  const bufferedMs = Math.max(0, now - bufferStartedAtMsRef.current);
-                  bufferStartedAtMsRef.current = 0;
-                  if (turboAnchorWallMsRef.current > 0 && bufferedMs < 4500) {
-                    turboAnchorWallMsRef.current += Math.round(bufferedMs * 0.65);
-                  }
-                  if (bufferedMs >= 3000) {
-                    bufferCooldownUntilMsRef.current = now + computeSmoothTurboCadence(speedRef.current).bufferCooldownMs;
-                  }
-                }
-                if (prevState !== 1) {
-                  const plan = computeWatchHybridSpeedPlan(speedRef.current);
-                  if (!plan.shouldPause && (confirmedYtRateRef.current === null || Math.abs(confirmedYtRateRef.current - plan.ytApiRate) > 0.05)) {
-                    lastAppliedYtRateRef.current = null;
-                    syncNativeRateToPlayer(speedRef.current, false, true);
-                  }
-                }
-              }
-            },
-            onPlaybackRateChange: (ev: any) => {
-              if (disposed || typeof ev?.data !== 'number') return;
-              ytConnectedRef.current = true;
-              confirmedYtRateRef.current = ev.data;
-              setConfirmedYtRate((prev) => (prev === ev.data ? prev : ev.data));
-              const rateCheck = shouldReapplyWatchNativeRate({
-                desiredSpeed: speedRef.current,
-                reportedNativeRate: ev.data,
-                isPlaying: playerStateRef.current === 1
-              });
-              if (rateCheck.shouldApply && Date.now() - lastRateSyncSentAtRef.current >= 300) {
-                lastAppliedYtRateRef.current = null;
-                syncNativeRateToPlayer(speedRef.current, false, true);
-              }
-            },
-            onError: (ev: any) => {
-              if (disposed) return;
-              const code = Number(ev?.data);
-              if (code === 100 || code === 101 || code === 150 || code === 152 || code === 153) {
-                setEmbedRestricted(true);
-              }
-            }
+        for (let i = 0; i < vid.seekable.length; i += 1) {
+          if (localTarget >= vid.seekable.start(i) && localTarget <= vid.seekable.end(i)) {
+            canSeekBuffered = true;
+            break;
           }
-        });
-        ytPlayerRef.current = boundPlayer;
-      } catch {}
-    });
-
-    return () => {
-      disposed = true;
-      ytPlayerRef.current = null;
-      // Clear YT.Player's internal polling interval without calling destroy() so React keeps full ownership of <iframe>
-      try {
-        if (boundPlayer && typeof boundPlayer.i === 'number') {
-          window.clearInterval(boundPlayer.i);
         }
       } catch {}
-    };
-  }, [viewMode, activeVideo.videoId, useOfflinePlayback, effectiveOnline]);
+      if (canSeekBuffered && localTarget >= 0) {
+        try {
+          vid.currentTime = localTarget;
+          playerTimeRef.current = safeSec;
+          setPlaybackTimeSec(safeSec);
+        } catch {}
+      } else {
+        const nextAnchor = Math.floor(safeSec);
+        pendingSeekTimeRef.current = null;
+        streamStartOffsetRef.current = nextAnchor;
+        setStreamStartOffsetSec(nextAnchor);
+        setPlayerBuffering(true);
+        playerTimeRef.current = nextAnchor;
+        setPlaybackTimeSec(nextAnchor);
+      }
+      return;
+    }
+    try {
+      vid.currentTime = safeSec;
+      playerTimeRef.current = safeSec;
+      setPlaybackTimeSec(safeSec);
+    } catch {}
+  };
 
-  // Wire OS Auto-PiP + MediaSession + background visibility detection for Offline downloaded videos
+  const handleSeekBy = (deltaSec: number) => {
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      handleSeekToAbsolute((playerTimeRef.current || 0) + deltaSec);
+      return;
+    }
+    const vid = offlineVideoRef.current;
+    if (!vid) return;
+    const currentAbs = streamStartOffsetRef.current + (vid.currentTime || 0);
+    handleSeekToAbsolute(currentAbs + deltaSec);
+  };
+
+  const handleToggleMute = () => {
+    resumeSharedBoostAudioContext();
+    const next = !isMuted;
+    manualMuteRef.current = next;
+    setIsMuted(next);
+    if (!next && playerVolumeRef.current === 0) {
+      playerVolumeRef.current = 50;
+      setPlayerVolume(50);
+    }
+    const cfg = computeWatchAudioGainConfig(playerVolumeRef.current);
+    if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+      sendYtCommand(next ? 'mute' : 'unMute');
+      if (!next) sendYtCommand('setVolume', [cfg.ytVolumePercent]);
+      return;
+    }
+    applyVideoVolumeAndBoostNow(offlineVideoRef.current, cfg.clampedPercent, next);
+  };
+
+  const handleVideoStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    resumeSharedBoostAudioContext();
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (showWatchSettings || streamError) return;
+    if (!activeStreamUrl && !(effectiveOnline && playerEngine === 'shielded')) return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('button, input, a, [data-no-gesture="true"]')) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+
+    const { side, visualHeightPx } = resolveWatchSwipeGestureSide({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      rect,
+      rotateDeg: landscapeLayout.rotateDeg
+    });
+
+    const startValue =
+      side === 'brightness'
+        ? playerBrightnessRef.current
+        : isMuted
+        ? 0
+        : playerVolumeRef.current;
+
+    swipeGestureRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      rotateDeg: landscapeLayout.rotateDeg,
+      side,
+      visualHeightPx,
+      startValue,
+      lockedAxis: 'pending'
+    };
+  };
+
+  const handleVideoStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = swipeGestureRef.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+
+    const { visualRightPx, visualUpPx } = mapWatchSwipeDeltasToVisualAxes({
+      dxScreen: e.clientX - g.startX,
+      dyScreen: e.clientY - g.startY,
+      rotateDeg: g.rotateDeg
+    });
+
+    if (g.lockedAxis === 'pending') {
+      const dist = Math.max(Math.abs(visualUpPx), Math.abs(visualRightPx));
+      if (dist < 10) return;
+      if (Math.abs(visualUpPx) >= Math.abs(visualRightPx) * 1.1) {
+        g.lockedAxis = 'vertical';
+        suppressNextStageClickRef.current = true;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {}
+      } else {
+        g.lockedAxis = 'horizontal';
+        return;
+      }
+    }
+
+    if (g.lockedAxis !== 'vertical') return;
+
+    const nextValue = computeWatchGestureLevel({
+      startPercent: g.startValue,
+      visualUpPx,
+      visualHeightPx: g.visualHeightPx,
+      maxPercent: g.side === 'volume' ? 200 : 100
+    });
+
+    if (g.side === 'brightness') {
+      playerBrightnessRef.current = nextValue;
+      setPlayerBrightness(nextValue);
+      showGestureOverlayHud('brightness', nextValue);
+    } else {
+      applyWatchVolume(nextValue);
+      showGestureOverlayHud('volume', nextValue);
+    }
+  };
+
+  const handleVideoStagePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    const g = swipeGestureRef.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    swipeGestureRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {}
+    if (g.lockedAxis === 'vertical') {
+      const latestVal =
+        g.side === 'brightness' ? playerBrightnessRef.current : isMuted ? 0 : playerVolumeRef.current;
+      showGestureOverlayHud(g.side, latestVal, 850);
+      window.setTimeout(() => {
+        suppressNextStageClickRef.current = false;
+      }, 80);
+    }
+  };
+
+  // Auto-hide player HUD smoothly while playing (unless Settings panel is open)
   useEffect(() => {
-    if (viewMode !== 'player' || !useOfflinePlayback) return;
+    if (hudHideTimerRef.current) {
+      clearTimeout(hudHideTimerRef.current);
+      hudHideTimerRef.current = null;
+    }
+    if (viewMode === 'player' && isPlayerPlaying && showPlayerHud && !showWatchSettings) {
+      hudHideTimerRef.current = setTimeout(() => {
+        setShowPlayerHud(false);
+      }, 3600);
+    }
+    return () => {
+      if (hudHideTimerRef.current) {
+        clearTimeout(hudHideTimerRef.current);
+        hudHideTimerRef.current = null;
+      }
+    };
+  }, [viewMode, isPlayerPlaying, showPlayerHud, showWatchSettings]);
+
+  // Unified Native Video Lifecycle: OS Auto-PiP, full MediaSession, background play guard & return speed lock
+  useEffect(() => {
+    if (viewMode !== 'player' || !activeStreamUrl) return;
     const vid = offlineVideoRef.current;
     if (!vid) return;
 
     try {
-      (vid as any).autoPictureInPicture = true;
+      (vid as any).autoPictureInPicture = backgroundPlayEnabled;
+      (vid as any).preservesPitch = true;
+      (vid as any).mozPreservesPitch = true;
+      (vid as any).webkitPreservesPitch = true;
     } catch {}
-
-    const attemptStart = async () => {
-      if (speedRef.current <= 0.01) return;
-      enforceHtml5RateNow(vid, speedRef.current);
-      try {
-        await vid.play();
-        enforceHtml5RateNow(vid, speedRef.current);
-        setIsPlayerPlaying(true);
-      } catch (err: any) {
-        if (err?.name === 'NotAllowedError') {
-          try {
-            vid.muted = true;
-            await vid.play();
-            enforceHtml5RateNow(vid, speedRef.current);
-            setIsPlayerPlaying(true);
-          } catch {}
-        }
-      }
-    };
-    void attemptStart();
 
     const tryRequestOsPip = async () => {
       try {
@@ -1788,21 +1496,17 @@ export const WatchView: React.FC<WatchViewProps> = ({
       return false;
     };
 
-    const handleVisibility = () => {
-      if (document.visibilityState === 'hidden' && !vid.paused) {
-        void tryRequestOsPip();
-      } else if (document.visibilityState === 'visible') {
-        enforceHtml5RateNow(vid, speedRef.current);
+    const resumeTimers: number[] = [];
+    const clearResumeTimers = () => {
+      while (resumeTimers.length > 0) {
+        const t = resumeTimers.pop();
+        if (t !== undefined) window.clearTimeout(t);
       }
     };
-    const handleLeavePip = () => {
-      enforceHtml5RateNow(vid, speedRef.current);
-    };
 
-    document.addEventListener('visibilitychange', handleVisibility);
-    vid.addEventListener('leavepictureinpicture', handleLeavePip);
-    try {
-      if ('mediaSession' in navigator) {
+    const syncMediaSessionMetadata = () => {
+      try {
+        if (!('mediaSession' in navigator)) return;
         navigator.mediaSession.metadata = new MediaMetadata({
           title: activeVideo.title,
           artist: activeVideo.channel || 'NOVA Watch',
@@ -1814,177 +1518,469 @@ export const WatchView: React.FC<WatchViewProps> = ({
             }
           ]
         });
+        navigator.mediaSession.setActionHandler('play', () => {
+          userPausedRef.current = false;
+          enforceHtml5RateNow(vid, speedRef.current);
+          vid.play().then(() => setIsPlayerPlaying(true)).catch(() => {});
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+          userPausedRef.current = true;
+          vid.pause();
+          setIsPlayerPlaying(false);
+        });
+        navigator.mediaSession.setActionHandler('seekbackward', (details) => {
+          const skip = Number(details?.seekOffset) || 10;
+          try {
+            vid.currentTime = Math.max(0, (vid.currentTime || 0) - skip);
+          } catch {}
+        });
+        navigator.mediaSession.setActionHandler('seekforward', (details) => {
+          const skip = Number(details?.seekOffset) || 10;
+          try {
+            const dur = Number.isFinite(vid.duration) ? vid.duration : Infinity;
+            vid.currentTime = Math.min(dur, (vid.currentTime || 0) + skip);
+          } catch {}
+        });
+        navigator.mediaSession.setActionHandler('seekto', (details) => {
+          if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+            try {
+              vid.currentTime = Math.max(0, details.seekTime);
+            } catch {}
+          }
+        });
         navigator.mediaSession.setActionHandler('enterpictureinpicture' as any, () => {
           void tryRequestOsPip();
         });
+      } catch {}
+    };
+
+    syncMediaSessionMetadata();
+
+    const attemptStart = async () => {
+      if (speedRef.current <= 0.01 || userPausedRef.current) return;
+      enforceHtml5RateNow(vid, speedRef.current);
+      syncMuteForSpeed(speedRef.current, muteAbove2xRef.current);
+      try {
+        await vid.play();
+        enforceHtml5RateNow(vid, speedRef.current);
+        setIsPlayerPlaying(true);
+      } catch (err: any) {
+        if (err?.name === 'NotAllowedError') {
+          try {
+            vid.muted = true;
+            setIsMuted(true);
+            await vid.play();
+            enforceHtml5RateNow(vid, speedRef.current);
+            setIsPlayerPlaying(true);
+          } catch {}
+        }
       }
-    } catch {}
+    };
+    void attemptStart();
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        clearResumeTimers();
+        if (backgroundPlayEnabledRef.current && !userPausedRef.current && speedRef.current > 0.01) {
+          void tryRequestOsPip();
+          // Guard against mobile browsers auto-pausing inline playback right as the app leaves foreground
+          resumeTimers.push(
+            window.setTimeout(() => {
+              if (
+                document.visibilityState === 'hidden' &&
+                backgroundPlayEnabledRef.current &&
+                !userPausedRef.current &&
+                speedRef.current > 0.01
+              ) {
+                enforceHtml5RateNow(vid, speedRef.current);
+                if (vid.paused) {
+                  vid.play().catch(() => {});
+                }
+                void tryRequestOsPip();
+              }
+            }, 140)
+          );
+          resumeTimers.push(
+            window.setTimeout(() => {
+              if (
+                document.visibilityState === 'hidden' &&
+                backgroundPlayEnabledRef.current &&
+                !userPausedRef.current &&
+                speedRef.current > 0.01 &&
+                vid.paused &&
+                !document.pictureInPictureElement
+              ) {
+                vid.play().catch(() => {});
+              }
+            }, 420)
+          );
+        }
+      } else if (document.visibilityState === 'visible') {
+        clearResumeTimers();
+        enforceHtml5RateNow(vid, speedRef.current);
+        resumeTimers.push(window.setTimeout(() => enforceHtml5RateNow(vid, speedRef.current), 250));
+        resumeTimers.push(window.setTimeout(() => enforceHtml5RateNow(vid, speedRef.current), 700));
+      }
+    };
+
+    const onFocusOrPageShow = () => {
+      if (document.visibilityState === 'visible') {
+        enforceHtml5RateNow(vid, speedRef.current);
+        setTimeout(() => enforceHtml5RateNow(vid, speedRef.current), 220);
+      }
+    };
+
+    const onLeavePip = () => {
+      enforceHtml5RateNow(vid, speedRef.current);
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocusOrPageShow);
+    window.addEventListener('pageshow', onFocusOrPageShow);
+    vid.addEventListener('leavepictureinpicture', onLeavePip);
 
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibility);
-      vid.removeEventListener('leavepictureinpicture', handleLeavePip);
+      clearResumeTimers();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocusOrPageShow);
+      window.removeEventListener('pageshow', onFocusOrPageShow);
+      vid.removeEventListener('leavepictureinpicture', onLeavePip);
     };
-  }, [viewMode, activeVideo.videoId, useOfflinePlayback, offlinePlayerUrl]);
+  }, [viewMode, activeVideo.videoId, activeStreamUrl, backgroundPlayEnabled, playerEngine, useOfflinePlayback]);
 
-  // Guaranteed YouTube Handshake, Confirmed Rate Lock (0.25x–2.0x), & Smooth DASH Hybrid Speed Engine (>2.0x–4.0x)
+  // Fast 5s watchdog: if native stream stalls on server-side bot protection or upstream slowness, auto-switch to Shielded Player
   useEffect(() => {
-    if (viewMode !== 'player' || useOfflinePlayback) return;
-    const plan = computeWatchHybridSpeedPlan(playbackSpeed);
-    if (plan.extraRatePerSec <= 0) {
-      turboAnchorWallMsRef.current = 0;
+    if (
+      viewMode !== 'player' ||
+      useOfflinePlayback ||
+      !effectiveOnline ||
+      playerEngine !== 'native' ||
+      !activeStreamUrl
+    ) {
+      return;
+    }
+    nativeLoadedRef.current = false;
+    const timer = window.setTimeout(() => {
+      if (
+        !nativeLoadedRef.current &&
+        playerEngineRef.current === 'native' &&
+        !useOfflinePlaybackRef.current
+      ) {
+        const resumeAt = Math.floor(
+          streamStartOffsetRef.current + (offlineVideoRef.current?.currentTime || playerTimeRef.current || 0)
+        );
+        setYtStartAnchorSec(resumeAt);
+        setPlayerEngine('shielded');
+        playerEngineRef.current = 'shielded';
+        setStreamError(false);
+        setPlayerBuffering(true);
+      }
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [
+    viewMode,
+    useOfflinePlayback,
+    effectiveOnline,
+    playerEngine,
+    activeVideo.videoId,
+    activeStreamUrl,
+    streamQuality,
+    streamStartOffsetSec,
+    streamRetryTick
+  ]);
+
+  // Shielded Unblocked Player Lifecycle: bidirectional postMessage sync, Quality & 0.25x-2x Speed Lock
+  useEffect(() => {
+    if (
+      viewMode !== 'player' ||
+      useOfflinePlayback ||
+      !effectiveOnline ||
+      playerEngine !== 'shielded' ||
+      !activeVideo?.videoId
+    ) {
+      return;
     }
 
-    turboAnchorWallMsRef.current = 0;
-    let dutyPhaseStart = Date.now();
+    ytConnectedRef.current = false;
+    confirmedYtRateRef.current = null;
+    setConfirmedYtRate(null);
+    lastYtRateSyncAtRef.current = 0;
 
-    const timer = setInterval(() => {
-      const now = Date.now();
-      const cadence = computeSmoothTurboCadence(plan.requestedRate);
+    const targetYtQuality = mapQualityToYouTubeKey(streamQuality);
+    const bufferingSafetyTimer = window.setTimeout(() => {
+      setPlayerBuffering(false);
+    }, 2200);
 
-      // Read live state, time, and playback rate directly from official YT.Player when attached
-      const ytPlayer = ytPlayerRef.current;
-      if (ytPlayer) {
+    const applyShieldedQualityAndRate = () => {
+      const plan = computeWatchHybridSpeedPlan(speedRef.current);
+      sendYtCommand('setPlaybackQualityRange', [targetYtQuality, targetYtQuality]);
+      sendYtCommand('setPlaybackQuality', [targetYtQuality]);
+      sendYtCommand('setVolume', [playerVolumeRef.current]);
+      if (plan.shouldPause) {
+        sendYtCommand('pauseVideo');
+      } else {
+        lastYtRateSyncAtRef.current = Date.now();
+        sendYtCommand('setPlaybackRate', [plan.ytApiRate]);
+        syncMuteForSpeed(speedRef.current, muteAbove2xRef.current);
+        if (!userPausedRef.current) {
+          sendYtCommand('playVideo');
+        }
+      }
+    };
+
+    const onYtMessage = (ev: MessageEvent) => {
+      if (typeof ev.origin === 'string' && !ev.origin.includes('youtube')) return;
+      let payload: any = null;
+      if (typeof ev.data === 'string') {
         try {
-          const pState = ytPlayer.getPlayerState?.();
-          if (typeof pState === 'number' && pState >= -1) {
-            ytConnectedRef.current = true;
-            if (pState !== playerStateRef.current) {
-              playerStateRef.current = pState;
-              setIsPlayerPlaying(pState === 1);
-            }
-          }
-          const pRate = ytPlayer.getPlaybackRate?.();
-          if (typeof pRate === 'number' && Number.isFinite(pRate) && pRate > 0) {
-            confirmedYtRateRef.current = pRate;
-            setConfirmedYtRate((prev) => (prev === pRate ? prev : pRate));
-          }
-          const pTime = ytPlayer.getCurrentTime?.();
-          const inBriefSeekGuard =
-            lastSeekAtRef.current > 0 &&
-            now - lastSeekAtRef.current < cadence.seekGuardMs &&
-            typeof pTime === 'number' &&
-            pTime < lastSeekTargetRef.current - 2.5;
-          if (typeof pTime === 'number' && Number.isFinite(pTime) && pTime >= 0 && !inBriefSeekGuard) {
-            lastObservedVideoSecRef.current = pTime;
-            lastConfirmedYtTimeRef.current = pTime;
-            playerTimeRef.current = pTime;
-            playerTimeUpdatedAtRef.current = now;
-            if (now - lastUiTimeSyncMsRef.current >= 900) {
-              lastUiTimeSyncMsRef.current = now;
-              setPlaybackTimeSec(pTime);
-            }
-          }
-          const pDur = ytPlayer.getDuration?.();
-          if (typeof pDur === 'number' && Number.isFinite(pDur) && pDur > 0) {
-            playerDurationRef.current = pDur;
-          }
-        } catch {}
-      }
-
-      // Always verify & lock YouTube iframe native rate until YouTube actually confirms it
-      const syncCheck = shouldSyncYouTubeNativeRate({
-        desiredSpeed: playbackSpeed,
-        ytConnected: ytConnectedRef.current,
-        confirmedYtRate: confirmedYtRateRef.current,
-        lastSentAtMs: lastRateSyncSentAtRef.current,
-        nowMs: now,
-        retryCooldownMs: 550
-      });
-      if (syncCheck.shouldSendHandshake || syncCheck.shouldSendRate) {
-        lastRateSyncSentAtRef.current = now;
-        if (syncCheck.shouldSendHandshake) {
-          initYouTubeListening();
-        }
-        if (syncCheck.shouldSendRate && syncCheck.targetRate > 0) {
-          lastAppliedYtRateRef.current = syncCheck.targetRate;
-          sendYouTubeCommand('setPlaybackRate', [syncCheck.targetRate]);
-        }
-      }
-
-      if (plan.shouldPause) return;
-
-      if (plan.extraRatePerSec > 0) {
-        const liveState = playerStateRef.current;
-
-        const baseConfirmedSec = lastConfirmedYtTimeRef.current;
-        let currentSec = baseConfirmedSec;
-        if (liveState === 1 && playerTimeUpdatedAtRef.current > 0) {
-          const tinyGapSec = Math.min(0.35, Math.max(0, (now - playerTimeUpdatedAtRef.current) / 1000));
-          currentSec = baseConfirmedSec + tinyGapSec * plan.ytApiRate;
-        }
-
-        // Wait until previous seek settles (with GOP keyframe snap tolerance)
-        if (
-          !isTurboSeekSettled({
-            nowMs: now,
-            lastSeekAtMs: lastSeekAtRef.current,
-            lastSeekTargetSec: lastSeekTargetRef.current,
-            currentVideoTimeSec: baseConfirmedSec,
-            lastSeekOriginSec: lastSeekOriginSecRef.current,
-            settleTimeoutMs: cadence.settleTimeoutMs
-          })
-        ) {
+          payload = JSON.parse(ev.data);
+        } catch {
           return;
         }
+      } else if (ev.data && typeof ev.data === 'object') {
+        payload = ev.data;
+      }
+      if (!payload) return;
 
-        const step = computeDriftAnchoredTurboStep({
-          playerState: liveState,
-          requestedRate: plan.requestedRate,
-          nowMs: now,
-          anchorWallMs: turboAnchorWallMsRef.current,
-          anchorVideoSec: turboAnchorVideoSecRef.current,
-          currentVideoTimeSec: currentSec,
-          lastSeekAtMs: lastSeekAtRef.current,
-          bufferCooldownUntilMs: bufferCooldownUntilMsRef.current,
-          videoDurationSec: playerDurationRef.current,
-          minIntervalMs: cadence.minIntervalMs,
-          minDriftSec: cadence.minDriftSec,
-          maxSingleHopSec: cadence.maxSingleHopSec,
-          maxDriftBeforeReanchorSec: cadence.maxDriftBeforeReanchorSec
-        });
-
-        if (step.shouldReanchor) {
-          turboAnchorWallMsRef.current = now;
-          turboAnchorVideoSecRef.current = currentSec;
-          return;
-        }
-
-        if (step.shouldSeek) {
-          lastSeekOriginSecRef.current = currentSec;
-          lastSeekAtRef.current = now;
-          lastSeekTargetRef.current = step.targetSec;
-          lastObservedVideoSecRef.current = step.targetSec;
-          playerTimeUpdatedAtRef.current = now;
-          turboSeekCountRef.current += 1;
-          speedControlsRef.current?.setAttribute('data-turbo-seeks', String(turboSeekCountRef.current));
-          if (confirmedYtRateRef.current === null || Math.abs(confirmedYtRateRef.current - 2) > 0.05) {
-            lastAppliedYtRateRef.current = 2;
-            lastRateSyncSentAtRef.current = now;
-            sendYouTubeCommand('setPlaybackRate', [2]);
-          }
-          sendYouTubeCommand('seekTo', [step.targetSec, true]);
-        }
+      if (payload.event === 'onReady') {
+        ytConnectedRef.current = true;
+        setPlayerBuffering(false);
+        setStreamError(false);
+        applyShieldedQualityAndRate();
         return;
       }
 
-      if (plan.useDutyCycle) {
-        const cycleMs = 600;
-        const posInCycle = (now - dutyPhaseStart) % cycleMs;
-        const shouldBeActive = posInCycle < cycleMs * plan.activeDutyRatio;
-        if (shouldBeActive) {
-          if (lastAppliedYtRateRef.current !== 0.25) {
-            lastAppliedYtRateRef.current = 0.25;
-            sendYouTubeCommand('setPlaybackRate', [0.25]);
+      if (payload.event === 'onPlaybackQualityChange' && typeof payload.info === 'string') {
+        const mapped = mapYouTubeKeyToQuality(payload.info);
+        if (mapped) setActualVideoQuality(mapped);
+      }
+
+      if (payload.event === 'infoDelivery' && payload.info) {
+        const info = payload.info;
+        if (!ytConnectedRef.current) {
+          ytConnectedRef.current = true;
+          setStreamError(false);
+        }
+        if (typeof info.playerState === 'number') {
+          if (info.playerState === 1) {
+            setIsPlayerPlaying(true);
+            setPlayerBuffering(false);
+          } else if (info.playerState === 2) {
+            setIsPlayerPlaying(false);
+            setPlayerBuffering(false);
+          } else if (info.playerState === 3) {
+            setPlayerBuffering(true);
+            ytBufferingCooldownUntilRef.current = Date.now() + 900;
+          } else if (info.playerState === 0) {
+            setIsPlayerPlaying(false);
+            setPlayerBuffering(false);
+            setShowPlayerHud(true);
           }
-          sendYouTubeCommand('playVideo');
-        } else {
-          sendYouTubeCommand('pauseVideo');
+        }
+        if (typeof info.duration === 'number' && Number.isFinite(info.duration) && info.duration > 0) {
+          playerDurationRef.current = info.duration;
+          setPlaybackDurationSec(info.duration);
+        }
+        if (typeof info.currentTime === 'number' && Number.isFinite(info.currentTime)) {
+          playerTimeRef.current = info.currentTime;
+          const now = Date.now();
+          if (now - lastUiTimeSyncMsRef.current >= 350) {
+            lastUiTimeSyncMsRef.current = now;
+            setPlaybackTimeSec(info.currentTime);
+          }
+        }
+        if (typeof info.playbackQuality === 'string') {
+          const mapped = mapYouTubeKeyToQuality(info.playbackQuality);
+          if (mapped) setActualVideoQuality(mapped);
+        }
+        if (typeof info.playbackRate === 'number' && Number.isFinite(info.playbackRate)) {
+          confirmedYtRateRef.current = info.playbackRate;
+          setConfirmedYtRate(info.playbackRate);
+          const check = shouldReapplyWatchNativeRate({
+            desiredSpeed: speedRef.current,
+            reportedNativeRate: info.playbackRate,
+            isPlaying: info.playerState === 1
+          });
+          if (check.shouldApply) {
+            lastYtRateSyncAtRef.current = Date.now();
+            sendYtCommand('setPlaybackRate', [check.targetNativeRate]);
+          }
         }
       }
-    }, 250);
+    };
 
-    return () => clearInterval(timer);
-  }, [viewMode, playbackSpeed, activeVideo.videoId, useOfflinePlayback]);
+    const syncInterval = window.setInterval(() => {
+      const syncDecision = shouldSyncYouTubeNativeRate({
+        desiredSpeed: speedRef.current,
+        ytConnected: ytConnectedRef.current,
+        confirmedYtRate: confirmedYtRateRef.current,
+        lastSentAtMs: lastYtRateSyncAtRef.current,
+        nowMs: Date.now()
+      });
+      if (syncDecision.shouldSendHandshake) {
+        sendYtListeningHandshake();
+      }
+      if (syncDecision.shouldSendRate) {
+        lastYtRateSyncAtRef.current = Date.now();
+        sendYtCommand('setPlaybackQualityRange', [targetYtQuality, targetYtQuality]);
+        sendYtCommand('setPlaybackQuality', [targetYtQuality]);
+        sendYtCommand('setPlaybackRate', [syncDecision.targetRate]);
+      }
+    }, 450);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (backgroundPlayEnabledRef.current && !userPausedRef.current && speedRef.current > 0.01) {
+          window.setTimeout(() => sendYtCommand('playVideo'), 180);
+          window.setTimeout(() => sendYtCommand('playVideo'), 450);
+        }
+      } else {
+        applyShieldedQualityAndRate();
+      }
+    };
+
+    window.addEventListener('message', onYtMessage);
+    document.addEventListener('visibilitychange', onVisibility);
+    sendYtListeningHandshake();
+
+    return () => {
+      window.clearTimeout(bufferingSafetyTimer);
+      window.clearInterval(syncInterval);
+      window.removeEventListener('message', onYtMessage);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [
+    viewMode,
+    useOfflinePlayback,
+    effectiveOnline,
+    playerEngine,
+    activeVideo.videoId,
+    streamQuality,
+    ytReloadNonce
+  ]);
+
+  // Smooth >2.0x Hybrid Cadence for Shielded Engine (locks 2x native + pre-buffered forward hops for 2.25x-4.0x)
+  useEffect(() => {
+    if (
+      viewMode !== 'player' ||
+      useOfflinePlayback ||
+      playerEngine !== 'shielded' ||
+      !isPlayerPlaying ||
+      playbackSpeed <= 2.05
+    ) {
+      return;
+    }
+
+    const cadence = computeSmoothTurboCadence(playbackSpeed);
+    ytTurboIdealTimeRef.current = playerTimeRef.current;
+    ytTurboLastTickAtRef.current = Date.now();
+
+    const turboTimer = window.setInterval(() => {
+      if (userPausedRef.current) return;
+      const now = Date.now();
+      const dtSec = Math.max(0, Math.min(2.0, (now - ytTurboLastTickAtRef.current) / 1000));
+      ytTurboLastTickAtRef.current = now;
+      ytTurboIdealTimeRef.current += dtSec * speedRef.current;
+
+      const currentSec = playerTimeRef.current || 0;
+      const dur = playerDurationRef.current || 0;
+      if (dur > 0 && currentSec >= dur - 1.5) return;
+
+      const drift = ytTurboIdealTimeRef.current - currentSec;
+      if (drift > cadence.maxDriftBeforeReanchorSec || drift < -4) {
+        ytTurboIdealTimeRef.current = currentSec;
+        return;
+      }
+
+      if (now < ytBufferingCooldownUntilRef.current) return;
+      if (now - ytLastSeekAtRef.current < cadence.minIntervalMs) return;
+
+      const settled = isTurboSeekSettled({
+        nowMs: now,
+        lastSeekAtMs: ytLastSeekAtRef.current,
+        lastSeekTargetSec: ytLastSeekTargetRef.current,
+        currentVideoTimeSec: currentSec,
+        lastSeekOriginSec: ytLastSeekOriginRef.current,
+        settleTimeoutMs: cadence.settleTimeoutMs
+      });
+      if (!settled) return;
+
+      if (drift >= cadence.minDriftSec) {
+        const hop = Math.min(cadence.maxSingleHopSec, Math.max(cadence.minDriftSec, drift));
+        const target = dur > 0 ? Math.min(dur - 0.8, currentSec + hop) : currentSec + hop;
+        ytLastSeekAtRef.current = now;
+        ytLastSeekTargetRef.current = target;
+        ytLastSeekOriginRef.current = currentSec;
+        sendYtCommand('seekTo', [target, true]);
+      }
+    }, 350);
+
+    return () => window.clearInterval(turboTimer);
+  }, [viewMode, useOfflinePlayback, playerEngine, isPlayerPlaying, playbackSpeed]);
+
+  // Smooth sub-0.25x duty cycle (between 0.05x and 0.20x) where native floor is 0.25x
+  useEffect(() => {
+    if (viewMode !== 'player' || (!activeStreamUrl && playerEngine !== 'shielded')) return;
+    const plan = computeWatchHybridSpeedPlan(playbackSpeed);
+    if (!plan.useDutyCycle) return;
+
+    let dutyPhaseStart = Date.now();
+    const timer = window.setInterval(() => {
+      if (userPausedRef.current) return;
+      const now = Date.now();
+      const cycleMs = 600;
+      const posInCycle = (now - dutyPhaseStart) % cycleMs;
+      const shouldPlay = posInCycle < cycleMs * plan.activeDutyRatio;
+      if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+        if (shouldPlay) {
+          sendYtCommand('setPlaybackRate', [0.25]);
+          sendYtCommand('playVideo');
+        } else {
+          sendYtCommand('pauseVideo');
+        }
+        return;
+      }
+      const vid = offlineVideoRef.current;
+      if (!vid) return;
+      if (shouldPlay) {
+        enforceHtml5RateNow(vid, 0.25);
+        if (vid.paused) vid.play().catch(() => {});
+      } else if (!vid.paused) {
+        vid.pause();
+      }
+    }, 150);
+
+    return () => window.clearInterval(timer);
+  }, [viewMode, playbackSpeed, activeStreamUrl, playerEngine, useOfflinePlayback]);
+
+  // Publish MediaSession playback state & position cleanly while playing
+  useEffect(() => {
+    try {
+      if (!('mediaSession' in navigator)) return;
+      navigator.mediaSession.playbackState = isPlayerPlaying ? 'playing' : 'paused';
+      if (
+        typeof navigator.mediaSession.setPositionState === 'function' &&
+        Number.isFinite(playbackDurationSec) &&
+        playbackDurationSec > 0
+      ) {
+        navigator.mediaSession.setPositionState({
+          duration: playbackDurationSec,
+          playbackRate: clampNativeVideoSpeed(playbackSpeed || 1.0),
+          position: Math.max(0, Math.min(playbackDurationSec, playbackTimeSec || 0))
+        });
+      }
+    } catch {}
+  }, [isPlayerPlaying, playbackSpeed, playbackTimeSec, playbackDurationSec]);
+
+  // Reset tracking whenever switching videos or stream mode
+  useEffect(() => {
+    nativeLoadedRef.current = false;
+    playerTimeRef.current = 0;
+    playerDurationRef.current = 0;
+    setPlayerBuffering(true);
+    setStreamError(false);
+    setIsPlayerPlaying(false);
+  }, [viewMode, activeVideo.videoId, useOfflinePlayback]);
 
   const loadVideos = async (
     query: string,
@@ -2137,17 +2133,24 @@ export const WatchView: React.FC<WatchViewProps> = ({
     }
   }, [pendingWatchTarget]);
 
-  // Restore exact video, position & playback mode when returning from Floating PiP Mini-Player
+  // Restore exact video, position & playback mode when returning to Watch
   useEffect(() => {
     if (!resumeSession?.video?.videoId) return;
     const s = resumeSession;
     onClearResumeSession?.();
     setActiveVideo(s.video);
     setViewMode('player');
-    setEmbedRestricted(false);
-    setHideEndCards(false);
+    setStreamError(false);
+    nativeLoadedRef.current = false;
+    setPlayerEngine('native');
+    playerEngineRef.current = 'native';
+    ytConnectedRef.current = false;
+    confirmedYtRateRef.current = null;
+    setConfirmedYtRate(null);
+    setYtStartAnchorSec(Math.floor(s.currentTimeSec || 0));
     setPlaybackSpeed(s.playbackSpeed || 1.0);
     speedRef.current = s.playbackSpeed || 1.0;
+    userPausedRef.current = s.isPlaying === false;
     pendingSeekTimeRef.current = s.currentTimeSec > 0.4 ? s.currentTimeSec : null;
     playerTimeRef.current = s.currentTimeSec || 0;
     setPlaybackTimeSec(s.currentTimeSec || 0);
@@ -2203,21 +2206,23 @@ export const WatchView: React.FC<WatchViewProps> = ({
       });
       openVideoInPlayer(resolved);
       setUrlInput('');
-      onShowToast?.(`Playing "${resolved.title}" from YouTube`, 'success');
+      onShowToast?.(`Playing "${resolved.title}"`, 'success');
     } catch (err: any) {
-      onShowToast?.(err?.message || 'Enter a valid YouTube video URL, channel URL, or 11-character video ID', 'error');
+      onShowToast?.(err?.message || 'Enter a valid video URL, channel URL, or video ID', 'error');
     } finally {
       setResolvingUrl(false);
     }
   };
 
   const handleShareYouTubeLink = async () => {
-    const ytUrl = `https://www.youtube.com/watch?v=${activeVideo.videoId}`;
+    const shareUrl = isEmbedOnlyVideoId(activeVideo.videoId) && activeVideo.embedUrl
+      ? activeVideo.embedUrl
+      : `https://www.youtube.com/watch?v=${activeVideo.videoId}`;
     try {
-      await navigator.clipboard?.writeText(ytUrl);
+      await navigator.clipboard?.writeText(shareUrl);
     } catch {}
     setShareCopied(true);
-    onShowToast?.('YouTube video link copied!', 'info');
+    onShowToast?.('Video link copied!', 'info');
     setTimeout(() => setShareCopied(false), 2000);
   };
 
@@ -2259,51 +2264,29 @@ export const WatchView: React.FC<WatchViewProps> = ({
   const speedHudDisplay = getWatchSpeedHudDisplay({
     requestedSpeed: playbackSpeed,
     useOfflinePlayback,
+    useNativeStream: !useOfflinePlayback && playerEngine === 'native',
     isPlaying: isPlayerPlaying,
-    confirmedYtRate
+    confirmedYtRate: playerEngine === 'shielded' ? confirmedYtRate : clampNativeVideoSpeed(playbackSpeed)
   });
   const isLiked = !!likedIds[activeVideo.videoId];
   const isSubscribed = !!subscribedChannels[activeVideo.channel];
   const isActiveDownloaded = offlineVideoIdSet.has(activeVideo.videoId);
   const activeDownloadProgress = downloadingMap[activeVideo.videoId];
   const isActiveExporting = !!exportingMap[activeVideo.videoId];
-  const embedSrc = buildYouTubeFastEmbedUrl(
-    activeVideo.videoId,
-    typeof window !== 'undefined' ? window.location.origin : ''
+  const activeDownloadsSummary = useMemo(
+    () => summarizeActiveWatchDownloads(downloadSnapshot.jobs),
+    [downloadSnapshot.jobs]
   );
 
-  const endScreenState = shouldShowWatchEndScreenHideControl({
-    currentTimeSec: playbackTimeSec,
-    durationSec: playbackDurationSec,
-    ended: videoEnded,
-    hideEndCards,
-    useNativeStream: false,
-    useOfflinePlayback
-  });
-
-  const endScreenNextVideos = useMemo(() => {
-    const others = queueVideos.filter((v) => v.videoId !== activeVideo.videoId);
-    if (others.length >= 2) return others.slice(0, 2);
-    const fallback = INITIAL_YOUTUBE_VIDEOS.filter(
-      (v) => v.videoId !== activeVideo.videoId && !others.some((o) => o.videoId === v.videoId)
-    );
-    return [...others, ...fallback].slice(0, 2);
-  }, [queueVideos, activeVideo.videoId]);
-
-  const handleHideEndCards = () => {
-    setHideEndCards(true);
-    onShowToast?.('End-screen suggestion cards hidden.', 'info');
-  };
-
   const buildCurrentFloatingSession = (autoRequestOsPip = false): FloatingWatchSession => {
-    const htmlVid = useOfflinePlayback ? offlineVideoRef.current : null;
+    const htmlVid = offlineVideoRef.current;
     const liveSec = htmlVid ? htmlVid.currentTime || 0 : playerTimeRef.current || playbackTimeSec || 0;
     const livePlaying = htmlVid ? !htmlVid.paused : isPlayerPlaying || speedRef.current > 0;
     return {
       video: activeVideo,
       currentTimeSec: liveSec,
       playbackSpeed,
-      useNativeStream: false,
+      useNativeStream: !useOfflinePlayback && playerEngine === 'native',
       useOfflinePlayback: Boolean(useOfflinePlayback && offlinePlayerUrl),
       offlineBlobUrl: offlinePlayerUrl,
       isPlaying: livePlaying,
@@ -2312,10 +2295,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
     };
   };
 
-  // Publish live playback snapshot to App.tsx so navigating away or backgrounding auto-launches Floating Mini-Player
+  // Publish live playback snapshot to App.tsx so navigating away or backgrounding continues smoothly
   useEffect(() => {
     if (!onActivePlaybackSnapshot) return;
-    if (viewMode === 'player' && activeVideo?.videoId) {
+    if (viewMode === 'player' && activeVideo?.videoId && backgroundPlayEnabled) {
       onActivePlaybackSnapshot(buildCurrentFloatingSession(false));
     } else {
       onActivePlaybackSnapshot(null);
@@ -2326,32 +2309,9 @@ export const WatchView: React.FC<WatchViewProps> = ({
     isPlayerPlaying,
     playbackSpeed,
     useOfflinePlayback,
-    offlinePlayerUrl
+    offlinePlayerUrl,
+    backgroundPlayEnabled
   ]);
-
-  const handleFloatMiniPlayerNow = async (autoOsPip = false) => {
-    if (autoOsPip) {
-      const htmlVid = useOfflinePlayback ? offlineVideoRef.current : null;
-      if (htmlVid && document.pictureInPictureEnabled && !document.pictureInPictureElement) {
-        try {
-          await htmlVid.requestPictureInPicture();
-          onShowToast?.('Popped video into floating Picture-in-Picture window!', 'success');
-          return;
-        } catch {}
-      }
-    }
-    const snap = buildCurrentFloatingSession(autoOsPip);
-    onActivePlaybackSnapshot?.(null);
-    onFloatMiniPlayer?.(snap);
-  };
-
-  const handleToggleEndCardsVisibility = () => {
-    if (hideEndCards) {
-      setHideEndCards(false);
-    } else {
-      handleHideEndCards();
-    }
-  };
 
   const renderVideoCard = (item: YouTubeVideoItem, testPrefix = 'watch-video-card', eager = false) => {
     const isSaved = offlineVideoIdSet.has(item.videoId);
@@ -2436,6 +2396,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             </div>
           </div>
         </div>
+        {!isEmbedOnlyVideoId(item.videoId) && (
         <div className="flex items-center justify-between gap-2 px-1 pt-0.5">
           <div className="flex items-center gap-1.5">
             <button
@@ -2487,6 +2448,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             <i className={`fa-solid ${isExporting ? 'fa-xmark' : 'fa-file-arrow-down'} text-[11px]`}></i>
           </button>
         </div>
+        )}
       </div>
     );
   };
@@ -2535,6 +2497,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             </div>
           </div>
         </button>
+        {!isEmbedOnlyVideoId(shortItem.videoId) && (
         <button
           type="button"
           data-testid={`watch-short-download-${shortItem.videoId}`}
@@ -2556,6 +2519,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           <i className={`fa-solid ${isDownloading ? 'fa-xmark' : isSaved ? 'fa-circle-play' : 'fa-download'} text-[10px]`}></i>
           <span>{isDownloading ? `${dlPct}% · Stop` : isSaved ? 'Play Offline' : 'Download'}</span>
         </button>
+        )}
       </div>
     );
   };
@@ -2572,7 +2536,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             className="flex items-center gap-2.5 text-left cursor-pointer group"
           >
             <div className="w-9 h-9 rounded-xl bg-red-600 text-white flex items-center justify-center text-base flex-shrink-0">
-              <i className="fa-brands fa-youtube"></i>
+              <i className="fa-solid fa-play"></i>
             </div>
             <div>
               <h2 className="font-display font-bold text-base sm:text-lg text-zinc-950 dark:text-white leading-tight group-hover:text-red-500 transition-colors">
@@ -2585,6 +2549,22 @@ export const WatchView: React.FC<WatchViewProps> = ({
           </button>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              data-testid="watch-musify-tab"
+              onClick={() => {
+                setHasOpenedMusify(true);
+                setViewMode('musify');
+              }}
+              className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                viewMode === 'musify'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 hover:bg-emerald-500/20'
+              }`}
+            >
+              <i className="fa-solid fa-headphones text-xs"></i>
+              <span>NOVA Musify</span>
+            </button>
             <button
               type="button"
               data-testid="watch-downloads-tab"
@@ -2629,7 +2609,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           </div>
         </div>
 
-        {!effectiveOnline && (
+        {!effectiveOnline && viewMode !== 'musify' && (
           <div
             data-testid="watch-offline-banner"
             className="rounded-xl bg-amber-500/12 border border-amber-500/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2"
@@ -2652,7 +2632,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
           </div>
         )}
 
-        {effectiveOnline && (
+        {effectiveOnline && viewMode !== 'musify' && (
           <>
             {/* Search & Paste URL Row */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -2661,7 +2641,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   <i className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400 text-xs"></i>
                   <input
                     type="text"
-                    aria-label="Search YouTube videos"
+                    aria-label="Search NOVA Watch videos"
                     value={searchInput}
                     onChange={(e) => setSearchInput(e.target.value)}
                     placeholder="Search channel names, videos, songs, or paste URL..."
@@ -2689,10 +2669,10 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   <i className="fa-solid fa-link absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400 text-xs"></i>
                   <input
                     type="text"
-                    aria-label="Paste YouTube URL or Video ID"
+                    aria-label="Paste video URL or ID"
                     value={urlInput}
                     onChange={(e) => setUrlInput(e.target.value)}
-                    placeholder="Paste any YouTube / Shorts URL..."
+                    placeholder="Paste any video or reel link..."
                     className="w-full min-h-[42px] pl-9 pr-3 py-2 text-xs sm:text-sm rounded-xl bg-zinc-100 dark:bg-[#191B22] border border-zinc-200 dark:border-zinc-800 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:border-zinc-500 font-mono"
                   />
                 </div>
@@ -2733,6 +2713,51 @@ export const WatchView: React.FC<WatchViewProps> = ({
               })}
             </div>
           </>
+        )}
+
+        {/* Active Background Downloads Bar — never stops when searching or opening another video */}
+        {viewMode !== 'musify' && activeDownloadsSummary.count > 0 && (
+          <div
+            data-testid="watch-active-downloads-strip"
+            className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 flex flex-col gap-1.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+              <div className="flex items-center gap-2 min-w-0">
+                <i className="fa-solid fa-cloud-arrow-down animate-pulse"></i>
+                <span className="truncate">
+                  {activeDownloadsSummary.count === 1
+                    ? `Downloading "${activeDownloadsSummary.primaryTitle}" in background (${activeDownloadsSummary.averageProgress}%)`
+                    : `Downloading ${activeDownloadsSummary.count} videos in background (${activeDownloadsSummary.averageProgress}% avg)`}
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 shrink-0">
+                Keep searching freely
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {downloadSnapshot.jobs.map((job) => (
+                <div
+                  key={job.videoId}
+                  className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/80 dark:bg-zinc-900/90 border border-emerald-500/25 text-[11px]"
+                >
+                  <span className="font-semibold text-zinc-900 dark:text-white truncate max-w-[160px]">
+                    {job.title}
+                  </span>
+                  <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                    {job.quality} &middot; {job.progress}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCancelDownload(job.videoId, job.title)}
+                    aria-label={`Cancel download for ${job.title}`}
+                    className="w-4 h-4 rounded-full bg-rose-500/15 hover:bg-rose-500/30 text-rose-500 flex items-center justify-center cursor-pointer"
+                  >
+                    <i className="fa-solid fa-xmark text-[9px]"></i>
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
         )}
       </div>
 
@@ -2895,7 +2920,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
                                 )}
                               </div>
                               <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate mt-0.5 tabular-nums">
-                                {[ch.handle, ch.subscriberCountText, ch.videoCountText].filter(Boolean).join(' · ') || 'YouTube Channel'}
+                                {[ch.handle, ch.subscriberCountText, ch.videoCountText].filter(Boolean).join(' · ') || 'Creator Channel'}
                               </p>
                               {ch.description && (
                                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-1 mt-1">
@@ -3266,7 +3291,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
         </div>
       )}
 
-      {/* VIEW 3: VIDEO / SHORTS PLAYER + OFFLINE PLAYBACK + 0.0x - 4.0x TURBO ENGINE */}
+      {/* VIEW 3: UNIFIED NATIVE NOVA PLAYER (Zero YouTube Branding, True 0.25x-4.0x Speed, Auto OS PiP, Unified Settings) */}
       {viewMode === 'player' && (
         <div data-testid="watch-player-view" className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <div className="lg:col-span-2 space-y-3.5">
@@ -3276,16 +3301,29 @@ export const WatchView: React.FC<WatchViewProps> = ({
               data-landscape-active={isRotatedLandscape ? 'true' : 'false'}
               data-landscape-trigger={landscapeTrigger}
               data-rotate-deg={landscapeLayout.rotateDeg}
+              data-brightness={playerBrightness}
+              data-volume={isMuted ? 0 : playerVolume}
               onClick={() => {
-                if (isRotatedLandscape) setShowRotateHud((v) => !v);
+                if (suppressNextStageClickRef.current) {
+                  suppressNextStageClickRef.current = false;
+                  return;
+                }
+                if (isRotatedLandscape) {
+                  setShowRotateHud((v) => !v);
+                }
+                setShowPlayerHud((v) => !v);
               }}
               className={
                 isRotatedLandscape
-                  ? 'fixed inset-0 !m-0 z-[999] bg-black flex items-center justify-center overflow-hidden'
-                  : 'relative w-full rounded-2xl bg-black overflow-hidden border border-zinc-200 dark:border-zinc-800 shadow-lg flex justify-center group'
+                  ? 'fixed inset-0 !m-0 z-[999] bg-black flex items-center justify-center overflow-hidden select-none'
+                  : 'relative w-full rounded-2xl bg-black overflow-hidden border border-zinc-200 dark:border-zinc-800 shadow-lg flex justify-center group select-none'
               }
             >
               <div
+                onPointerDown={handleVideoStagePointerDown}
+                onPointerMove={handleVideoStagePointerMove}
+                onPointerUp={handleVideoStagePointerEnd}
+                onPointerCancel={handleVideoStagePointerEnd}
                 style={
                   isRotatedLandscape
                     ? {
@@ -3299,32 +3337,84 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 }
                 className={
                   isRotatedLandscape
-                    ? 'relative bg-black flex items-center justify-center'
+                    ? 'relative bg-black flex items-center justify-center touch-none'
                     : activeVideo.isShort
-                    ? 'w-full max-w-[360px] aspect-[9/16]'
-                    : 'w-full aspect-video'
+                    ? 'relative w-full max-w-[360px] aspect-[9/16] touch-none'
+                    : 'relative w-full aspect-video touch-none'
                 }
               >
-                {useOfflinePlayback && offlinePlayerUrl ? (
+                <div
+                  className="relative w-full h-full"
+                  style={
+                    brightnessVisual.cssBrightness !== 1
+                      ? { filter: `brightness(${brightnessVisual.cssBrightness})` }
+                      : undefined
+                  }
+                >
+                {effectiveOnline && isEmbedOnlyVideoId(activeVideo.videoId) && activeVideo.embedUrl && isAllowedExternalEmbedUrl(activeVideo.embedUrl) && !useOfflinePlayback ? (
+                  <iframe
+                    key={`ext-embed-${activeVideo.videoId}-${streamRetryTick}`}
+                    data-testid="watch-external-embed-player"
+                    title={activeVideo.title}
+                    src={activeVideo.embedUrl}
+                    allow="autoplay; fullscreen; picture-in-picture"
+                    sandbox="allow-scripts allow-same-origin allow-presentation"
+                    referrerPolicy="no-referrer-when-downgrade"
+                    onLoad={() => {
+                      setPlayerBuffering(false);
+                      setStreamError(false);
+                    }}
+                    className="w-full h-full border-0 bg-black"
+                  />
+                ) : activeStreamUrl && (useOfflinePlayback || playerEngine === 'native') ? (
                   <video
                     ref={offlineVideoRef}
-                    key={`offline-${activeVideo.videoId}`}
-                    data-testid="watch-offline-video-player"
-                    src={offlinePlayerUrl}
-                    controls
-                    autoPlay
+                    key={`${useOfflinePlayback ? 'offline' : 'native'}-${activeVideo.videoId}-${streamQuality}-${streamStartOffsetSec}-${streamRetryTick}`}
+                    data-testid={useOfflinePlayback ? 'watch-offline-video-player' : 'watch-native-video-player'}
+                    data-requested-quality={streamQuality}
+                    data-actual-quality={actualVideoQuality || streamQuality}
+                    src={activeStreamUrl}
+                    poster={activeVideo.thumb || `https://i.ytimg.com/vi/${activeVideo.videoId}/hqdefault.jpg`}
+                    autoPlay={playbackSpeed > 0.01}
                     playsInline
                     preload="auto"
                     style={{ transform: 'translateZ(0)' }}
+                    onWaiting={() => setPlayerBuffering(true)}
+                    onLoadedData={() => {
+                      nativeLoadedRef.current = true;
+                      setPlayerBuffering(false);
+                      setStreamError(false);
+                    }}
+                    onResize={(e) => {
+                      const vid = e.currentTarget;
+                      const detected = detectWatchActualQualityLabel(vid.videoWidth, vid.videoHeight, null);
+                      if (detected) setActualVideoQuality(detected);
+                    }}
                     onPlay={(e) => {
+                      nativeLoadedRef.current = true;
                       setIsPlayerPlaying(true);
-                      setVideoEnded(false);
+                      setPlayerBuffering(false);
+                      setStreamError(false);
+                      applyVideoVolumeAndBoostNow(
+                        e.currentTarget,
+                        playerVolumeRef.current,
+                        manualMuteRef.current ||
+                          playerVolumeRef.current <= 0 ||
+                          (speedRef.current > 2.0 && muteAbove2xRef.current)
+                      );
                       enforceHtml5RateNow(e.currentTarget, speedRef.current);
                     }}
                     onPlaying={(e) => {
+                      nativeLoadedRef.current = true;
+                      setIsPlayerPlaying(true);
+                      setPlayerBuffering(false);
+                      setStreamError(false);
                       enforceHtml5RateNow(e.currentTarget, speedRef.current);
                     }}
                     onCanPlay={(e) => {
+                      nativeLoadedRef.current = true;
+                      setPlayerBuffering(false);
+                      setStreamError(false);
                       enforceHtml5RateNow(e.currentTarget, speedRef.current);
                     }}
                     onRateChange={(e) => {
@@ -3332,53 +3422,139 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         enforceHtml5RateNow(e.currentTarget, speedRef.current);
                       }
                     }}
-                    onPause={() => setIsPlayerPlaying(false)}
-                    onEnded={() => setVideoEnded(true)}
+                    onPause={(e) => {
+                      const vid = e.currentTarget;
+                      if (
+                        typeof document !== 'undefined' &&
+                        document.visibilityState === 'hidden' &&
+                        backgroundPlayEnabledRef.current &&
+                        !userPausedRef.current &&
+                        !document.pictureInPictureElement &&
+                        speedRef.current > 0.01
+                      ) {
+                        vid.play().catch(() => {});
+                        return;
+                      }
+                      setIsPlayerPlaying(false);
+                    }}
+                    onEnded={() => {
+                      setIsPlayerPlaying(false);
+                      setShowPlayerHud(true);
+                    }}
                     onTimeUpdate={(e) => {
                       const vid = e.currentTarget;
-                      playerTimeRef.current = vid.currentTime || 0;
-                      if (Number.isFinite(vid.duration) && vid.duration > 0) {
-                        playerDurationRef.current = vid.duration;
+                      const absTime = streamStartOffsetRef.current + (vid.currentTime || 0);
+                      playerTimeRef.current = absTime;
+                      const fallbackDur = parseWatchLengthToSeconds(activeVideo?.lengthText);
+                      const validDur =
+                        Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : fallbackDur;
+                      if (validDur > 0) {
+                        playerDurationRef.current = validDur;
                       }
                       const now = Date.now();
-                      if (now - lastUiTimeSyncMsRef.current >= 700) {
+                      if (now - lastUiTimeSyncMsRef.current >= 450) {
                         lastUiTimeSyncMsRef.current = now;
-                        setPlaybackTimeSec(vid.currentTime || 0);
-                        if (Number.isFinite(vid.duration) && vid.duration > 0) {
-                          setPlaybackDurationSec(vid.duration);
+                        setPlaybackTimeSec(absTime);
+                        if (validDur > 0) {
+                          setPlaybackDurationSec(validDur);
                         }
                       }
                     }}
                     onLoadedMetadata={() => {
-                      if (offlineVideoRef.current) {
-                        if (Number.isFinite(offlineVideoRef.current.duration) && offlineVideoRef.current.duration > 0) {
-                          playerDurationRef.current = offlineVideoRef.current.duration;
-                          setPlaybackDurationSec(offlineVideoRef.current.duration);
-                        }
-                        if (pendingSeekTimeRef.current !== null && pendingSeekTimeRef.current > 0.4) {
-                          const target = pendingSeekTimeRef.current;
-                          pendingSeekTimeRef.current = null;
+                      const vid = offlineVideoRef.current;
+                      if (!vid) return;
+                      nativeLoadedRef.current = true;
+                      const detected = detectWatchActualQualityLabel(vid.videoWidth, vid.videoHeight, null);
+                      if (detected) setActualVideoQuality(detected);
+                      const fallbackDur = parseWatchLengthToSeconds(activeVideo?.lengthText);
+                      const validDur =
+                        Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : fallbackDur;
+                      if (validDur > 0) {
+                        playerDurationRef.current = validDur;
+                        setPlaybackDurationSec(validDur);
+                      }
+                      if (pendingSeekTimeRef.current !== null && pendingSeekTimeRef.current > 0.4) {
+                        const target = pendingSeekTimeRef.current;
+                        pendingSeekTimeRef.current = null;
+                        if (Number.isFinite(vid.duration) && vid.duration > 0) {
                           try {
-                            offlineVideoRef.current.currentTime = target;
+                            vid.currentTime = Math.min(vid.duration - 0.1, target);
                           } catch {}
                         }
-                        enforceHtml5RateNow(offlineVideoRef.current, speedRef.current);
                       }
+                      applyVideoVolumeAndBoostNow(
+                        vid,
+                        playerVolumeRef.current,
+                        manualMuteRef.current ||
+                          playerVolumeRef.current <= 0 ||
+                          (speedRef.current > 2.0 && muteAbove2xRef.current)
+                      );
+                      enforceHtml5RateNow(vid, speedRef.current);
                     }}
                     onError={(e) => {
                       const mediaErr = e.currentTarget.error;
                       if (mediaErr && mediaErr.code === 1) return;
                       setIsPlayerPlaying(false);
-                      if (effectiveOnline && activeVideo) {
-                        setUseOfflinePlayback(false);
-                        onShowToast?.('Offline copy could not play — switching back to normal online player.', 'info');
-                      } else {
-                        onShowToast?.('Saved video could not play on this device. Please re-download when online.', 'error');
+                      if (useOfflinePlayback) {
+                        setPlayerBuffering(false);
+                        if (effectiveOnline && activeVideo) {
+                          setUseOfflinePlayback(false);
+                          onShowToast?.('Offline copy could not play — switching back to online stream.', 'info');
+                        } else {
+                          setStreamError(true);
+                          onShowToast?.('Saved video could not play on this device.', 'error');
+                        }
+                        return;
                       }
+                      if (effectiveOnline && activeVideo?.videoId) {
+                        nativeLoadedRef.current = false;
+                        const resumeAt = Math.floor(
+                          streamStartOffsetRef.current + (e.currentTarget.currentTime || playerTimeRef.current || 0)
+                        );
+                        setYtStartAnchorSec(resumeAt);
+                        setPlayerEngine('shielded');
+                        playerEngineRef.current = 'shielded';
+                        setStreamError(false);
+                        setPlayerBuffering(true);
+                        return;
+                      }
+                      setPlayerBuffering(false);
+                      setStreamError(true);
                     }}
                     className="w-full h-full object-contain bg-black"
                   />
-                ) : !effectiveOnline ? (
+                ) : effectiveOnline && activeVideo?.videoId && playerEngine === 'shielded' && !useOfflinePlayback ? (
+                  <div className="relative w-full h-full bg-black overflow-hidden">
+                    <iframe
+                      ref={ytIframeRef}
+                      key={`shielded-${activeVideo.videoId}-${streamQuality}-${ytStartAnchorSec}-${ytReloadNonce}`}
+                      data-testid="watch-shielded-player"
+                      data-requested-quality={streamQuality}
+                      data-actual-quality={actualVideoQuality || streamQuality}
+                      title={activeVideo.title}
+                      src={`https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeVideo.videoId)}?enablejsapi=1&controls=0&modestbranding=1&rel=0&iv_load_policy=3&disablekb=1&fs=0&playsinline=1&cc_load_policy=0&autoplay=${
+                        playbackSpeed > 0.01 && !userPausedRef.current ? 1 : 0
+                      }&start=${ytStartAnchorSec}&vq=${mapQualityToYouTubeKey(streamQuality)}&origin=${encodeURIComponent(
+                        typeof window !== 'undefined' ? window.location.origin : ''
+                      )}`}
+                      allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      onLoad={() => {
+                        sendYtListeningHandshake();
+                        window.setTimeout(() => sendYtListeningHandshake(), 300);
+                        window.setTimeout(() => setPlayerBuffering(false), 1200);
+                      }}
+                      className="w-full h-full border-0 pointer-events-none select-none bg-black"
+                    />
+                    {/* Paused / Ending Mask so YouTube paused logo, title bar, and end-cards stay hidden */}
+                    {(!isPlayerPlaying ||
+                      (playbackDurationSec > 15 && playbackDurationSec - playbackTimeSec <= 9)) && (
+                      <div className="pointer-events-none absolute inset-0 bg-black/75 backdrop-blur-[2px] z-10" />
+                    )}
+                    {/* Top gradient guard masking transient embed title/channel chrome */}
+                    <div className="pointer-events-none absolute inset-x-0 top-0 h-16 bg-gradient-to-b from-black/85 via-black/40 to-transparent z-10" />
+                  </div>
+                ) : (
                   <div className="w-full h-full flex flex-col items-center justify-center p-6 text-center gap-3 bg-zinc-950 text-white">
                     <i className="fa-solid fa-wifi text-3xl text-amber-400"></i>
                     <p className="text-sm font-bold">You are offline</p>
@@ -3387,159 +3563,322 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     </p>
                     <button
                       type="button"
-                      onClick={() => setViewMode('downloads')}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setViewMode('downloads');
+                      }}
                       className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
                     >
                       Go to Downloads ({offlineVideos.length})
                     </button>
                   </div>
-                ) : (
-                  <div className="relative w-full h-full bg-black">
-                    <iframe
-                      id={`nova-watch-yt-${activeVideo.videoId}`}
-                      ref={iframeRef}
-                      key={activeVideo.videoId}
-                      src={embedSrc}
-                      referrerPolicy="strict-origin-when-cross-origin"
-                      onLoad={() => {
-                        ytConnectedRef.current = false;
-                        confirmedYtRateRef.current = null;
-                        setConfirmedYtRate(null);
-                        lastRateSyncSentAtRef.current = 0;
-                        initYouTubeListening();
-                        if (pendingSeekTimeRef.current !== null && pendingSeekTimeRef.current > 0.4) {
-                          const target = pendingSeekTimeRef.current;
-                          pendingSeekTimeRef.current = null;
-                          setTimeout(() => sendYouTubeCommand('seekTo', [target, true]), 250);
-                        }
-                        syncNativeRateToPlayer(speedRef.current, speedRef.current > 0, true);
-                      }}
-                      onError={() => {
-                        setEmbedRestricted(true);
-                      }}
-                      title={activeVideo.title}
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-                      className="w-full h-full border-0"
-                    />
+                )}
+                {brightnessVisual.dimOverlayOpacity > 0 && (
+                  <div
+                    data-testid="watch-brightness-dim-layer"
+                    className="pointer-events-none absolute inset-0 bg-black z-[11]"
+                    style={{ opacity: brightnessVisual.dimOverlayOpacity }}
+                  />
+                )}
+                </div>
+
+                {/* Live Left/Right Swipe Gesture HUD (Brightness / Volume up to 200%) */}
+                {gestureOverlay && (
+                  <div
+                    data-testid="watch-gesture-hud"
+                    data-gesture-type={gestureOverlay.type}
+                    data-gesture-value={gestureOverlay.value}
+                    className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-40 px-4 py-2.5 rounded-2xl bg-black/85 backdrop-blur-md border border-white/15 text-white shadow-2xl flex items-center gap-3 min-w-[195px]"
+                  >
+                    <div
+                      className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
+                        gestureOverlay.type === 'brightness'
+                          ? 'bg-amber-400/20 text-amber-300'
+                          : gestureOverlay.value > 100
+                          ? 'bg-amber-500/25 text-amber-300'
+                          : 'bg-red-500/20 text-red-400'
+                      }`}
+                    >
+                      <i
+                        className={`fa-solid text-sm ${
+                          gestureOverlay.type === 'brightness'
+                            ? gestureOverlay.value <= 20
+                              ? 'fa-moon'
+                              : 'fa-sun'
+                            : gestureOverlay.value === 0
+                            ? 'fa-volume-xmark'
+                            : gestureOverlay.value < 50
+                            ? 'fa-volume-low'
+                            : 'fa-volume-high'
+                        }`}
+                      ></i>
+                    </div>
+                    <div className="flex-1 min-w-0 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+                        <span className="text-zinc-200 flex items-center gap-1">
+                          <span>
+                            {gestureOverlay.type === 'brightness'
+                              ? 'Brightness'
+                              : gestureOverlay.value > 100
+                              ? 'Volume Boost'
+                              : 'Volume'}
+                          </span>
+                        </span>
+                        <span
+                          className={`font-mono tabular-nums ${
+                            gestureOverlay.type === 'volume' && gestureOverlay.value > 100
+                              ? 'text-amber-300'
+                              : 'text-white'
+                          }`}
+                        >
+                          {gestureOverlay.value}%
+                        </span>
+                      </div>
+                      <div className="relative w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-[width] duration-75 ${
+                            gestureOverlay.type === 'brightness'
+                              ? 'bg-amber-400'
+                              : gestureOverlay.value > 100
+                              ? 'bg-gradient-to-r from-red-500 via-orange-500 to-amber-400'
+                              : 'bg-red-500'
+                          }`}
+                          style={{
+                            width: `${
+                              gestureOverlay.type === 'volume'
+                                ? Math.min(100, gestureOverlay.value / 2)
+                                : gestureOverlay.value
+                            }%`
+                          }}
+                        />
+                        {gestureOverlay.type === 'volume' && (
+                          <span
+                            title="100% Standard"
+                            className="absolute top-0 bottom-0 left-1/2 w-[1.5px] -translate-x-1/2 bg-white/80"
+                          />
+                        )}
+                      </div>
+                    </div>
                   </div>
                 )}
 
-                {/* YouTube-Style End-of-Video "Hide" Pill when YouTube end-screen cards appear near video end */}
-                {endScreenState.showYouTubeHidePill && (
-                  <button
-                    type="button"
-                    data-testid="watch-hide-endscreen-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleHideEndCards();
-                    }}
-                    className="absolute top-3 right-3 z-30 px-3 py-1.5 rounded-full bg-black/85 hover:bg-black border border-white/25 text-white text-xs font-bold flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors"
-                    title="Hide end-of-video suggestion popups (like YouTube Hide)"
-                  >
-                    <i className="fa-regular fa-eye-slash text-[11px]"></i>
-                    <span>Hide</span>
-                  </button>
+                {/* Buffering indicator */}
+                {(activeStreamUrl || playerEngine === 'shielded') && playerBuffering && !streamError && (
+                  <div className="pointer-events-none absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/80 text-white text-[11px] font-semibold flex items-center gap-1.5 z-10">
+                    <i className="fa-solid fa-circle-notch fa-spin text-red-500"></i>
+                    <span>Loading...</span>
+                  </div>
                 )}
 
-                {/* Subtle Restore Chip when user hid end-of-video popups */}
-                {endScreenState.showRestoreChip && (
-                  <button
-                    type="button"
-                    data-testid="watch-show-endscreen-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setHideEndCards(false);
-                    }}
-                    className="absolute top-3 right-3 z-30 px-2.5 py-1 rounded-full bg-black/75 hover:bg-black border border-white/20 text-white/90 text-[11px] font-semibold flex items-center gap-1.5 shadow cursor-pointer transition-colors"
-                    title="Show end-of-video suggestions again"
-                  >
-                    <i className="fa-regular fa-eye text-[10px]"></i>
-                    <span>Show</span>
-                  </button>
-                )}
-
-                {/* Collapsible NOVA Up-Next End-of-Video Popup (Native/Offline Player) with YouTube-style Hide button */}
-                {endScreenState.showNativeEndPopup && endScreenNextVideos.length > 0 && (
+                {/* Native Stream Error Recovery Overlay */}
+                {activeStreamUrl && streamError && (
                   <div
-                    data-testid="watch-endscreen-popup"
+                    data-testid="watch-stream-error"
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute bottom-14 right-3 left-3 sm:left-auto sm:w-[340px] z-30 rounded-2xl bg-black/90 border border-white/20 p-3 text-white shadow-2xl space-y-2.5"
+                    className="absolute inset-0 z-30 bg-black/90 flex flex-col items-center justify-center gap-3 p-5 text-center text-white"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-300 flex items-center gap-1.5">
-                        <i className="fa-solid fa-forward-step text-red-500 text-[10px]"></i>
-                        <span>{videoEnded ? 'Up Next' : 'Ending Soon · Up Next'}</span>
-                      </span>
+                    <i className="fa-solid fa-circle-exclamation text-2xl text-amber-400"></i>
+                    <p className="text-xs sm:text-sm font-bold max-w-sm">
+                      Stream could not load cleanly right now. Retry or play the next video.
+                    </p>
+                    <div className="flex items-center gap-2 flex-wrap justify-center">
                       <button
                         type="button"
-                        data-testid="watch-hide-endscreen-btn"
-                        onClick={handleHideEndCards}
-                        className="px-2.5 py-1 rounded-full bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                        title="Hide end-screen cards"
+                        onClick={() => {
+                          setStreamError(false);
+                          setPlayerBuffering(true);
+                          setStreamRetryTick((t) => t + 1);
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
                       >
-                        <i className="fa-regular fa-eye-slash text-[10px]"></i>
-                        <span>Hide</span>
+                        Retry Video
                       </button>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      {endScreenNextVideos.map((nextVid) => (
-                        <button
-                          key={nextVid.videoId}
-                          type="button"
-                          onClick={() => openVideoInPlayer(nextVid)}
-                          className="text-left group/card rounded-xl overflow-hidden bg-white/10 hover:bg-white/15 border border-white/10 transition-colors cursor-pointer"
-                        >
-                          <div className="relative aspect-video bg-zinc-900">
-                            <img
-                              src={nextVid.thumb || `https://i.ytimg.com/vi/${nextVid.videoId}/mqdefault.jpg`}
-                              alt={nextVid.title}
-                              className="w-full h-full object-cover"
-                            />
-                            {nextVid.lengthText && (
-                              <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/80 text-[9px] font-mono font-bold text-white">
-                                {nextVid.lengthText}
-                              </span>
-                            )}
-                          </div>
-                          <p className="p-1.5 text-[10px] font-semibold text-white line-clamp-2 leading-snug">
-                            {nextVid.title}
-                          </p>
-                        </button>
-                      ))}
+                      <button
+                        type="button"
+                        onClick={handleTryNextEmbeddable}
+                        className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Play Next Video
+                      </button>
                     </div>
                   </div>
                 )}
 
-                {/* Compact Top-Center Landscape Pill — opaque bg-black/85 for zero GPU blur lag over video */}
+                {/* Custom NOVA Video Player Overlay HUD (Zero YouTube Branding) */}
+                {(activeStreamUrl || (effectiveOnline && playerEngine === 'shielded')) && !streamError && (showPlayerHud || !isPlayerPlaying) && (
+                  <div
+                    data-testid="watch-custom-player-hud"
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute inset-0 z-20 flex flex-col justify-between bg-gradient-to-t from-black/85 via-black/15 to-black/45 p-2.5 sm:p-3.5 pointer-events-none"
+                  >
+                    {/* Top Row */}
+                    <div className="flex items-center justify-between gap-2 pointer-events-auto">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold tabular-nums ${
+                            useOfflinePlayback ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
+                          }`}
+                        >
+                          {playbackSpeed <= 0.01 ? '0x' : `${Number(playbackSpeed.toFixed(2))}x`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => !useOfflinePlayback && openWatchSettingsMenu('quality')}
+                          className="px-2 py-0.5 rounded-full bg-black/70 hover:bg-black/90 text-zinc-200 text-[10px] font-semibold cursor-pointer"
+                          title={useOfflinePlayback ? 'Playing offline saved copy' : 'Change video quality'}
+                        >
+                          {useOfflinePlayback
+                            ? actualVideoQuality
+                              ? `Offline · ${actualVideoQuality}`
+                              : 'Offline'
+                            : actualVideoQuality || streamQuality}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid="watch-overlay-settings-btn"
+                          onClick={() =>
+                            showWatchSettings ? closeWatchSettingsMenu() : openWatchSettingsMenu('main')
+                          }
+                          aria-label="Open player settings"
+                          className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer transition-all ${
+                            showWatchSettings
+                              ? 'bg-red-600 text-white rotate-45'
+                              : 'bg-black/75 hover:bg-black text-white border border-white/15'
+                          }`}
+                          title="Settings"
+                        >
+                          <i className="fa-solid fa-gear text-xs"></i>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Center Transport Controls (-10s, Play/Pause, +10s) */}
+                    <div className="flex items-center justify-center gap-5 sm:gap-8 pointer-events-auto">
+                      <button
+                        type="button"
+                        aria-label="Rewind 10 seconds"
+                        onClick={() => handleSeekBy(-10)}
+                        className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/65 hover:bg-black/85 border border-white/15 text-white flex flex-col items-center justify-center cursor-pointer transition-transform active:scale-95"
+                      >
+                        <i className="fa-solid fa-backward text-xs"></i>
+                        <span className="text-[8px] font-bold leading-none mt-0.5">10s</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        data-testid="watch-overlay-play-pause-btn"
+                        aria-label={isPlayerPlaying ? 'Pause video' : 'Play video'}
+                        onClick={handleTogglePlayPause}
+                        className="w-13 h-13 sm:w-14 sm:h-14 rounded-full bg-red-600/95 hover:bg-red-600 text-white flex items-center justify-center shadow-xl cursor-pointer transition-transform active:scale-95"
+                      >
+                        <i className={`fa-solid ${isPlayerPlaying ? 'fa-pause' : 'fa-play ml-0.5'} text-lg sm:text-xl`}></i>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label="Forward 10 seconds"
+                        onClick={() => handleSeekBy(10)}
+                        className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/65 hover:bg-black/85 border border-white/15 text-white flex flex-col items-center justify-center cursor-pointer transition-transform active:scale-95"
+                      >
+                        <i className="fa-solid fa-forward text-xs"></i>
+                        <span className="text-[8px] font-bold leading-none mt-0.5">10s</span>
+                      </button>
+                    </div>
+
+                    {/* Bottom Seek Bar & Quick Actions */}
+                    <div className="space-y-1.5 pointer-events-auto">
+                      <input
+                        type="range"
+                        aria-label="Seek video timeline"
+                        min={0}
+                        max={playbackDurationSec > 0 ? playbackDurationSec : 100}
+                        step={0.1}
+                        value={Math.min(playbackTimeSec, playbackDurationSec > 0 ? playbackDurationSec : 100)}
+                        onChange={(e) => handleSeekToAbsolute(parseFloat(e.target.value))}
+                        className="w-full h-1.5 accent-red-600 cursor-pointer"
+                      />
+                      <div className="flex items-center justify-between gap-2 text-white text-[11px]">
+                        <div className="flex items-center gap-2.5">
+                          <span className="font-mono font-semibold tabular-nums">
+                            {formatWatchTimestamp(playbackTimeSec)} / {formatWatchTimestamp(playbackDurationSec)}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={isMuted ? 'Unmute audio' : 'Mute audio'}
+                            onClick={handleToggleMute}
+                            className="w-7 h-7 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
+                          >
+                            <i className={`fa-solid ${isMuted ? 'fa-volume-xmark' : 'fa-volume-high'} text-[11px]`}></i>
+                          </button>
+                          {playerVolume > 100 && !isMuted && (
+                            <button
+                              type="button"
+                              data-testid="watch-hud-volume-boost-pill"
+                              onClick={() => openWatchSettingsMenu('main')}
+                              title="200% Volume Boost Active — tap to adjust"
+                              className="px-1.5 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/50 text-amber-300 text-[10px] font-extrabold tabular-nums cursor-pointer"
+                            >
+                              {playerVolume}%
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openWatchSettingsMenu('speed')}
+                            className="px-2 py-1 rounded-lg bg-white/15 hover:bg-white/25 font-bold tabular-nums cursor-pointer"
+                            title="Playback Speed"
+                          >
+                            {playbackSpeed === 0 ? 'Paused' : `${Number(playbackSpeed.toFixed(2))}x`}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={isRotatedLandscape ? 'Exit Landscape' : 'Rotate Landscape'}
+                            onClick={handleToggleRotateLandscape}
+                            className="w-7 h-7 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
+                          >
+                            <i className={`fa-solid ${isRotatedLandscape ? 'fa-compress' : 'fa-expand'} text-[11px]`}></i>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Compact Top-Center Landscape HUD */}
                 {isRotatedLandscape && (
                   <div
                     data-testid="watch-landscape-hud"
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute top-2 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5"
+                    className="absolute top-2 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5"
                   >
                     {showRotateHud ? (
                       <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/85 border border-white/15 text-white shadow-lg">
-                        <span
-                          data-testid="watch-landscape-speed-pill"
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums whitespace-nowrap ${
-                            speedHudDisplay.isRateSyncing ? 'bg-amber-600' : 'bg-red-600'
-                          }`}
-                        >
-                          {speedHudDisplay.pillLabel}
-                        </span>
                         <button
                           type="button"
-                          data-testid="watch-landscape-hide-cards-btn"
-                          onClick={handleToggleEndCardsVisibility}
-                          className={`px-2 py-1 rounded-full text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
-                            hideEndCards
-                              ? 'bg-emerald-600 text-white'
-                              : 'bg-white/15 hover:bg-white/25 text-white'
-                          }`}
-                          title="Hide or show end-of-video popup cards"
+                          data-testid="watch-landscape-speed-pill"
+                          onClick={() => openWatchSettingsMenu('speed')}
+                          className="px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums whitespace-nowrap bg-red-600 cursor-pointer"
                         >
-                          <i className={`fa-regular ${hideEndCards ? 'fa-eye' : 'fa-eye-slash'} text-[10px]`}></i>
-                          <span>{hideEndCards ? 'Show' : 'Hide'}</span>
+                          {playbackSpeed <= 0.01 ? '0x' : `${Number(playbackSpeed.toFixed(2))}x`}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="watch-landscape-settings-btn"
+                          onClick={() =>
+                            showWatchSettings ? closeWatchSettingsMenu() : openWatchSettingsMenu('main')
+                          }
+                          className={`px-2 py-1 rounded-full text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                            showWatchSettings ? 'bg-red-600 text-white' : 'bg-white/15 hover:bg-white/25 text-white'
+                          }`}
+                          title="Open Watch Settings"
+                        >
+                          <i className="fa-solid fa-gear text-[10px]"></i>
+                          <span>Settings</span>
                         </button>
                         <button
                           type="button"
@@ -3583,11 +3922,12 @@ export const WatchView: React.FC<WatchViewProps> = ({
                         className="px-3 py-0.5 rounded-full bg-black/80 hover:bg-black border border-white/15 text-white/90 text-[10px] font-semibold flex items-center gap-1 cursor-pointer"
                       >
                         <i className="fa-solid fa-chevron-down text-[8px]"></i>
-                        <span>Controls</span>
+                        <span>Settings</span>
                       </button>
                     )}
                   </div>
                 )}
+
               </div>
 
               {useOfflinePlayback && offlinePlayerUrl ? (
@@ -3601,269 +3941,479 @@ export const WatchView: React.FC<WatchViewProps> = ({
                   </span>
                 </div>
               ) : null}
-            </div>
 
-            {embedRestricted && (
-              <div
-                data-testid="watch-embed-recovery"
-                className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3"
-              >
-                <p className="text-xs text-amber-700 dark:text-amber-300 font-medium">
-                  This uploader restricted direct embed. Play inside NOVA Web Viewer, download offline, or skip to next video.
-                </p>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={handleTryNextEmbeddable}
-                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer"
-                  >
-                    Play Next Video
-                  </button>
-                  {onOpenInAppUrl && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenInAppUrl(`https://www.youtube.com/watch?v=${activeVideo.videoId}`, activeVideo.title)
-                      }
-                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                    >
-                      <span>Open In-App Browser</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* 0.0x - 4.0x Playback Speed Controller */}
-            <div
-              ref={speedControlsRef}
-              data-testid="watch-speed-controls"
-              data-playback-rate={playbackSpeed}
-              data-engine-mode={speedStatus.mode}
-              data-smooth-engine="drift-anchored"
-              data-player-playing={isPlayerPlaying ? 'true' : 'false'}
-              data-turbo-seeks={turboSeekCountRef.current}
-              className="bg-white dark:bg-[#121318] rounded-2xl border border-zinc-200 dark:border-zinc-800/90 p-3.5 space-y-2.5"
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2">
-                  <i className="fa-solid fa-gauge-high text-red-500 text-sm"></i>
-                  <span className="text-xs font-bold text-zinc-900 dark:text-white">
-                    Playback Speed (0.0x &ndash; 4.0x Smooth Sync)
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    data-testid="watch-hide-endcards-toggle"
-                    onClick={handleToggleEndCardsVisibility}
-                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                      hideEndCards
-                        ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950'
-                        : 'bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200'
-                    }`}
-                    title="Hide or show end-of-video suggestion popup cards (like YouTube Hide)"
-                  >
-                    <i className={`fa-regular ${hideEndCards ? 'fa-eye' : 'fa-eye-slash'} text-[10px]`}></i>
-                    <span>{hideEndCards ? 'End Cards Hidden' : 'Hide End Popups'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="watch-rotate-btn"
-                    onClick={handleToggleRotateLandscape}
-                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                      isRotatedLandscape
-                        ? 'bg-red-600 text-white'
-                        : 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 hover:opacity-90'
-                    }`}
-                    title="Rotate video to fill full landscape screen"
-                  >
-                    <i className="fa-solid fa-mobile-screen-button rotate-90 text-[10px]"></i>
-                    <span>{isRotatedLandscape ? 'Exit Landscape' : 'Rotate Landscape'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="watch-autorotate-toggle"
-                    onClick={async () => {
-                      const next = !autoRotateEnabled;
-                      if (next) {
-                        dismissedAutoLandscapeRef.current = false;
-                        // iOS 13+ requires sensor permission request inside a user click gesture
-                        try {
-                          const dm = (window as any).DeviceMotionEvent;
-                          if (dm && typeof dm.requestPermission === 'function') {
-                            await dm.requestPermission().catch(() => {});
-                          }
-                          const dor = (window as any).DeviceOrientationEvent;
-                          if (dor && typeof dor.requestPermission === 'function') {
-                            await dor.requestPermission().catch(() => {});
-                          }
-                        } catch {}
-                      } else {
-                        tiltLandscapeSideRef.current = null;
-                        setTiltLandscapeSide(null);
-                      }
-                      setAutoRotateEnabled(next);
-                    }}
-                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                      autoRotateEnabled
-                        ? 'bg-emerald-600/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
-                        : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400'
-                    }`}
-                    title="Automatically switch to fullscreen landscape when you rotate your phone"
-                  >
-                    <i className="fa-solid fa-arrows-rotate text-[10px]"></i>
-                    <span>{autoRotateEnabled ? 'Auto-Rotate On' : 'Auto-Rotate Off'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="watch-fullscreen-btn"
-                    onClick={handleToggleNativeFullscreen}
-                    className="px-2.5 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                    title="Toggle native fullscreen"
-                  >
-                    <i className={`fa-solid ${isNativeFullscreen ? 'fa-compress' : 'fa-expand'} text-[10px]`}></i>
-                    <span>{isNativeFullscreen ? 'Exit Full' : 'Full Screen'}</span>
-                  </button>
-                  {onFloatMiniPlayer && (
-                    <button
-                      type="button"
-                      data-testid="watch-pip-float-btn"
-                      onClick={() => handleFloatMiniPlayerNow(false)}
-                      className="px-2.5 py-1.5 rounded-lg bg-purple-600/15 hover:bg-purple-600/25 text-purple-600 dark:text-purple-400 border border-purple-500/30 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                      title="Float movable & resizable mini-player while browsing NOVA"
-                    >
-                      <i className="fa-solid fa-window-restore text-[10px]"></i>
-                      <span>Float Mini</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="watch-pip-os-btn"
-                    onClick={() => handleFloatMiniPlayerNow(true)}
-                    className="px-2.5 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                    title="Pop out Picture-in-Picture window when leaving the app"
-                  >
-                    <i className="fa-solid fa-clone text-[10px]"></i>
-                    <span>Pop Out PiP</span>
-                  </button>
-                  {playbackSpeed > 2.0 && (
-                    <button
-                      type="button"
-                      data-testid="watch-turbo-mute-toggle"
-                      onClick={() => {
-                        const next = !muteAbove2x;
-                        muteAbove2xRef.current = next;
-                        setMuteAbove2x(next);
-                        syncMuteForSpeed(speedRef.current, next, true);
-                      }}
-                      className={`px-2 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                        muteAbove2x
-                          ? 'bg-emerald-600/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
-                          : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300'
-                      }`}
-                    >
-                      <i className={`fa-solid ${muteAbove2x ? 'fa-volume-xmark' : 'fa-volume-high'} text-[10px]`}></i>
-                      <span>{muteAbove2x ? 'Silent >2x' : 'Audio On'}</span>
-                    </button>
-                  )}
-                  <span
-                    data-testid="watch-speed-badge"
-                    className={`text-xs font-extrabold tabular-nums ${
-                      speedStatus.mode === 'paused'
-                        ? 'text-amber-600 dark:text-amber-400'
-                        : speedStatus.mode === 'turbo'
-                        ? 'text-emerald-600 dark:text-emerald-400'
-                        : 'text-red-600 dark:text-red-400'
-                    }`}
-                  >
-                    {speedStatus.label}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-3">
-                <span className="text-[11px] font-mono text-zinc-400">0.0x</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={4}
-                  step={0.05}
-                  value={playbackSpeed}
-                  aria-label="YouTube Playback Speed"
-                  data-testid="watch-speed-slider"
-                  onChange={(e) => applyWatchSpeed(parseFloat(e.target.value))}
-                  className="flex-1 accent-red-600 cursor-pointer"
-                />
-                <span className="text-[11px] font-mono text-zinc-400">4.0x</span>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {SPEED_PRESETS.map((preset) => {
-                  const isSelected = Math.abs(playbackSpeed - preset) < 0.03;
-                  return (
-                    <button
-                      key={preset}
-                      type="button"
-                      data-testid={`watch-speed-preset-${preset}`}
-                      onClick={() => applyWatchSpeed(preset)}
-                      className={`min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-bold tabular-nums transition-colors cursor-pointer ${
-                        isSelected
-                          ? 'bg-red-600 text-white'
-                          : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700'
-                      }`}
-                    >
-                      {preset === 0 ? '0.0x Pause' : `${preset}x`}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {(speedHudDisplay.explanationText || speedHudDisplay.isRateSyncing) && (
+              {/* YouTube-Style Settings Sheet Modal (Rendered inside playerStageRef so it also works in Fullscreen) */}
+              {showWatchSettings && (
                 <div
-                  data-testid="watch-speed-sync-banner"
-                  className="rounded-xl bg-zinc-50 dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                  data-testid="watch-settings-backdrop"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeWatchSettingsMenu();
+                  }}
+                  className="fixed inset-0 z-[1050] bg-black/60 backdrop-blur-[2px] flex items-end sm:items-center justify-center p-2 sm:p-4"
                 >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <p className="text-[11px] font-bold text-zinc-900 dark:text-zinc-100">
-                      {speedHudDisplay.detailBadge}
-                    </p>
-                    {speedHudDisplay.explanationText && (
-                      <p className="text-[10.5px] text-zinc-500 dark:text-zinc-400 leading-snug">
-                        {speedHudDisplay.explanationText}
-                      </p>
+                  <div
+                    ref={speedControlsRef}
+                    data-testid="watch-settings-menu"
+                    data-playback-rate={playbackSpeed}
+                    data-engine-mode={speedStatus.mode}
+                    data-player-playing={isPlayerPlaying ? 'true' : 'false'}
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-md rounded-3xl bg-[#18191e] border border-white/15 text-white shadow-2xl overflow-hidden max-h-[85vh] overflow-y-auto"
+                  >
+                    {/* Grab Handle */}
+                    <div className="flex justify-center pt-2.5 pb-1 sm:hidden">
+                      <span className="w-10 h-1 rounded-full bg-white/25" />
+                    </div>
+
+                    {watchSettingsPage === 'main' && (
+                      <div className="p-2.5 space-y-0.5">
+                        <div className="flex items-center justify-between px-3 py-2 border-b border-white/10 mb-1">
+                          <span className="text-sm font-bold text-white flex items-center gap-2">
+                            <i className="fa-solid fa-gear text-zinc-300 text-sm"></i>
+                            <span>Player Settings</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={closeWatchSettingsMenu}
+                            aria-label="Close settings"
+                            className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer text-zinc-300"
+                          >
+                            <i className="fa-solid fa-xmark text-xs"></i>
+                          </button>
+                        </div>
+
+                        {/* Row 1: Playback Speed (submenu) */}
+                        <button
+                          type="button"
+                          data-testid="watch-settings-speed-row"
+                          onClick={() => setWatchSettingsPage('speed')}
+                          className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer text-left"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <i className="fa-solid fa-gauge-high w-5 text-center text-zinc-300 text-sm"></i>
+                            <span className="text-sm font-medium text-white">Playback speed</span>
+                          </div>
+                          <div className="flex items-center gap-2 text-xs text-zinc-400 shrink-0">
+                            <span
+                              data-testid="watch-speed-badge"
+                              className="font-semibold text-white tabular-nums"
+                            >
+                              {playbackSpeed === 0
+                                ? 'Paused'
+                                : Math.abs(playbackSpeed - 1) < 0.02
+                                ? 'Normal'
+                                : `${Number(playbackSpeed.toFixed(2))}x`}
+                            </span>
+                            <i className="fa-solid fa-chevron-right text-[10px]"></i>
+                          </div>
+                        </button>
+
+                        {/* Row 2: Quality (submenu, when streaming online) */}
+                        {!useOfflinePlayback && (
+                          <button
+                            type="button"
+                            data-testid="watch-settings-quality-row"
+                            onClick={() => setWatchSettingsPage('quality')}
+                            className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer text-left"
+                          >
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <i className="fa-solid fa-sliders w-5 text-center text-zinc-300 text-sm"></i>
+                              <span className="text-sm font-medium text-white">Quality</span>
+                            </div>
+                            <div className="flex items-center gap-2 text-xs text-zinc-400 shrink-0">
+                              <span className="font-semibold text-white">
+                                {actualVideoQuality && actualVideoQuality !== streamQuality
+                                  ? `${streamQuality} (${actualVideoQuality})`
+                                  : streamQuality}
+                              </span>
+                              <i className="fa-solid fa-chevron-right text-[10px]"></i>
+                            </div>
+                          </button>
+                        )}
+
+                        {/* Row 2b: Volume & 200% Loudness Boost */}
+                        <div className="px-3 py-3 rounded-2xl bg-white/[0.04] border border-white/10 space-y-2.5 my-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <i
+                                className={`fa-solid ${
+                                  isMuted || playerVolume === 0 ? 'fa-volume-xmark text-zinc-400' : 'fa-volume-high text-amber-300'
+                                } w-5 text-center text-sm`}
+                              ></i>
+                              <span className="text-sm font-medium text-white">Volume &amp; Boost</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              {playerVolume > 100 && !isMuted && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] font-bold uppercase tracking-wide">
+                                  Boost
+                                </span>
+                              )}
+                              <span
+                                data-testid="watch-volume-value-label"
+                                className="text-xs font-bold tabular-nums text-white"
+                              >
+                                {isMuted ? 'Muted' : `${playerVolume}%`}
+                              </span>
+                            </div>
+                          </div>
+                          <input
+                            type="range"
+                            data-testid="watch-volume-slider"
+                            aria-label="Volume and 200 percent loudness boost"
+                            min={0}
+                            max={200}
+                            step={5}
+                            value={isMuted ? 0 : playerVolume}
+                            onChange={(e) => applyWatchVolume(Number(e.target.value))}
+                            className="w-full h-1.5 accent-amber-400 cursor-pointer"
+                          />
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[10px] text-zinc-400">0%</span>
+                            <div className="flex items-center gap-1.5">
+                              {[100, 150, 200].map((preset) => {
+                                const active = !isMuted && playerVolume === preset;
+                                return (
+                                  <button
+                                    key={preset}
+                                    type="button"
+                                    data-testid={`watch-volume-preset-${preset}`}
+                                    onClick={() => applyWatchVolume(preset)}
+                                    className={`px-2 py-0.5 rounded-lg text-[11px] font-bold tabular-nums cursor-pointer transition-colors ${
+                                      active
+                                        ? preset > 100
+                                          ? 'bg-amber-500 text-black'
+                                          : 'bg-white text-black'
+                                        : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+                                    }`}
+                                  >
+                                    {preset}%
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <span className="text-[10px] text-amber-300 font-semibold">200% Max</span>
+                          </div>
+                          {playerEngine === 'shielded' && !useOfflinePlayback && playerVolume > 100 && (
+                            <p className="text-[10px] text-amber-300/90 leading-snug">
+                              Embed mode caps at 100% — use Download for full 200% boost.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Row 3: Rotate Screen */}
+                        <button
+                          type="button"
+                          data-testid="watch-rotate-btn"
+                          onClick={() => {
+                            closeWatchSettingsMenu();
+                            handleToggleRotateLandscape();
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer text-left"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <i className="fa-solid fa-mobile-screen-button rotate-90 w-5 text-center text-zinc-300 text-sm"></i>
+                            <span className="text-sm font-medium text-white">
+                              {isRotatedLandscape ? 'Exit Landscape' : 'Rotate to Landscape'}
+                            </span>
+                          </div>
+                          <span className="text-xs font-semibold text-zinc-400 shrink-0">
+                            {isRotatedLandscape ? 'Landscape' : 'Portrait'}
+                          </span>
+                        </button>
+
+                        {/* Row 4: Full Screen */}
+                        <button
+                          type="button"
+                          data-testid="watch-fullscreen-btn"
+                          onClick={() => {
+                            closeWatchSettingsMenu();
+                            handleToggleNativeFullscreen();
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer text-left"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <i className={`fa-solid ${isNativeFullscreen ? 'fa-compress' : 'fa-expand'} w-5 text-center text-zinc-300 text-sm`}></i>
+                            <span className="text-sm font-medium text-white">Full screen</span>
+                          </div>
+                          <span className="text-xs font-semibold text-zinc-400 shrink-0">
+                            {isNativeFullscreen ? 'On' : 'Off'}
+                          </span>
+                        </button>
+
+                        {/* Row 5: Auto-Rotate Toggle */}
+                        <button
+                          type="button"
+                          data-testid="watch-autorotate-toggle"
+                          onClick={async () => {
+                            const next = !autoRotateEnabled;
+                            if (next) {
+                              dismissedAutoLandscapeRef.current = false;
+                              try {
+                                const dm = (window as any).DeviceMotionEvent;
+                                if (dm && typeof dm.requestPermission === 'function') {
+                                  await dm.requestPermission().catch(() => {});
+                                }
+                                const dor = (window as any).DeviceOrientationEvent;
+                                if (dor && typeof dor.requestPermission === 'function') {
+                                  await dor.requestPermission().catch(() => {});
+                                }
+                              } catch {}
+                            } else {
+                              tiltLandscapeSideRef.current = null;
+                              setTiltLandscapeSide(null);
+                            }
+                            setAutoRotateEnabled(next);
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer text-left"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <i className="fa-solid fa-arrows-rotate w-5 text-center text-zinc-300 text-sm"></i>
+                            <span className="text-sm font-medium text-white">Auto-rotate screen</span>
+                          </div>
+                          <span
+                            className={`w-10 h-5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+                              autoRotateEnabled ? 'bg-red-600 justify-end' : 'bg-zinc-600 justify-start'
+                            }`}
+                          >
+                            <span className="w-4 h-4 rounded-full bg-white shadow" />
+                          </span>
+                        </button>
+
+                        {/* Row 6: Background Play & Small-Screen PiP Toggle */}
+                        <button
+                          type="button"
+                          data-testid="watch-bg-pip-toggle"
+                          onClick={() => {
+                            const next = !backgroundPlayEnabled;
+                            setBackgroundPlayEnabled(next);
+                            backgroundPlayEnabledRef.current = next;
+                            try {
+                              localStorage.setItem('nova_watch_bg_pip', next ? 'true' : 'false');
+                            } catch {}
+                            if (offlineVideoRef.current) {
+                              try {
+                                (offlineVideoRef.current as any).autoPictureInPicture = next;
+                              } catch {}
+                            }
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer text-left"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <i className="fa-solid fa-clone w-5 text-center text-zinc-300 text-sm"></i>
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-white">Background &amp; mini PiP</p>
+                              <p className="text-[11px] text-zinc-400">Keep playing when leaving app</p>
+                            </div>
+                          </div>
+                          <span
+                            className={`w-10 h-5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+                              backgroundPlayEnabled ? 'bg-red-600 justify-end' : 'bg-zinc-600 justify-start'
+                            }`}
+                          >
+                            <span className="w-4 h-4 rounded-full bg-white shadow" />
+                          </span>
+                        </button>
+
+                        {/* Row 7: Silent Above 2x Toggle */}
+                        <button
+                          type="button"
+                          data-testid="watch-turbo-mute-toggle"
+                          onClick={() => {
+                            const next = !muteAbove2x;
+                            muteAbove2xRef.current = next;
+                            setMuteAbove2x(next);
+                            syncMuteForSpeed(speedRef.current, next);
+                          }}
+                          className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 active:bg-white/15 transition-colors cursor-pointer text-left"
+                        >
+                          <div className="flex items-center gap-3.5 min-w-0">
+                            <i className={`fa-solid ${muteAbove2x ? 'fa-volume-xmark' : 'fa-volume-high'} w-5 text-center text-zinc-300 text-sm`}></i>
+                            <span className="text-sm font-medium text-white">Mute audio above 2x</span>
+                          </div>
+                          <span
+                            className={`w-10 h-5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
+                              muteAbove2x ? 'bg-red-600 justify-end' : 'bg-zinc-600 justify-start'
+                            }`}
+                          >
+                            <span className="w-4 h-4 rounded-full bg-white shadow" />
+                          </span>
+                        </button>
+                      </div>
+                    )}
+
+                    {watchSettingsPage === 'speed' && (
+                      <div className="p-4 space-y-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setWatchSettingsPage('main')}
+                            className="flex items-center gap-2 text-sm font-bold text-white hover:text-zinc-300 cursor-pointer"
+                          >
+                            <i className="fa-solid fa-arrow-left text-xs"></i>
+                            <span>Playback speed</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={closeWatchSettingsMenu}
+                            aria-label="Close speed settings"
+                            className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer text-zinc-300"
+                          >
+                            <i className="fa-solid fa-xmark text-xs"></i>
+                          </button>
+                        </div>
+
+                        {/* YouTube-style Center Speed Value */}
+                        <div className="text-center py-1">
+                          <span className="text-2xl font-bold font-display tabular-nums text-white">
+                            {playbackSpeed === 0 ? 'Paused' : `${Number(playbackSpeed.toFixed(2))}x`}
+                          </span>
+                          <p className="text-[11px] text-zinc-400 mt-0.5">
+                            {speedHudDisplay.detailBadge}
+                          </p>
+                        </div>
+
+                        {/* YouTube-style (-) [Slider] (+) */}
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            aria-label="Decrease speed"
+                            onClick={() => applyWatchSpeed(Math.max(0, Number((playbackSpeed - 0.25).toFixed(2))))}
+                            className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer shrink-0"
+                          >
+                            <i className="fa-solid fa-minus text-xs"></i>
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={4}
+                            step={0.05}
+                            value={playbackSpeed}
+                            aria-label="Playback Speed"
+                            data-testid="watch-speed-slider"
+                            onChange={(e) => applyWatchSpeed(parseFloat(e.target.value))}
+                            className="flex-1 accent-white cursor-pointer"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Increase speed"
+                            onClick={() => applyWatchSpeed(Math.min(4, Number((playbackSpeed + 0.25).toFixed(2))))}
+                            className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer shrink-0"
+                          >
+                            <i className="fa-solid fa-plus text-xs"></i>
+                          </button>
+                        </div>
+
+                        {/* Clean Preset Grid */}
+                        <div className="grid grid-cols-4 gap-2 pt-1">
+                          {SPEED_PRESETS.map((preset) => {
+                            const isSelected = Math.abs(playbackSpeed - preset) < 0.03;
+                            return (
+                              <button
+                                key={preset}
+                                type="button"
+                                data-testid={`watch-speed-preset-${preset}`}
+                                onClick={() => applyWatchSpeed(preset)}
+                                className={`py-2 px-2 rounded-full text-xs font-bold tabular-nums transition-colors cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-white text-black'
+                                    : 'bg-white/10 hover:bg-white/20 text-zinc-200'
+                                }`}
+                              >
+                                {preset === 0 ? '0.0x' : preset === 1 ? '1x Normal' : `${preset}x`}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {watchSettingsPage === 'quality' && (
+                      <div className="p-3 space-y-1">
+                        <div className="flex items-center justify-between px-2 py-2 border-b border-white/10 mb-1">
+                          <button
+                            type="button"
+                            onClick={() => setWatchSettingsPage('main')}
+                            className="flex items-center gap-2 text-sm font-bold text-white hover:text-zinc-300 cursor-pointer"
+                          >
+                            <i className="fa-solid fa-arrow-left text-xs"></i>
+                            <span>Quality</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={closeWatchSettingsMenu}
+                            aria-label="Close quality settings"
+                            className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer text-zinc-300"
+                          >
+                            <i className="fa-solid fa-xmark text-xs"></i>
+                          </button>
+                        </div>
+
+                        {([
+                          { id: '1080p', label: '1080p Full HD', desc: 'Crispest Full HD picture' },
+                          { id: '720p', label: '720p HD', desc: 'Sharp HD picture quality' },
+                          { id: '480p', label: '480p Standard', desc: 'Clear quality & balanced data' },
+                          { id: '360p', label: '360p Data Saver', desc: 'Fastest load & low data use' }
+                        ] as const).map((opt) => {
+                          const active = streamQuality === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              data-testid={`watch-stream-quality-${opt.id}`}
+                              onClick={() => {
+                                if (playerEngineRef.current === 'shielded' && !useOfflinePlaybackRef.current) {
+                                  const absTime = Math.floor(playerTimeRef.current || 0);
+                                  const ytKey = mapQualityToYouTubeKey(opt.id);
+                                  setYtStartAnchorSec(absTime);
+                                  setActualVideoQuality(null);
+                                  setStreamError(false);
+                                  setPlayerBuffering(true);
+                                  setStreamQuality(opt.id);
+                                  setYtReloadNonce((n) => n + 1);
+                                  sendYtCommand('setPlaybackQualityRange', [ytKey, ytKey]);
+                                  sendYtCommand('setPlaybackQuality', [ytKey]);
+                                } else {
+                                  const vid = offlineVideoRef.current;
+                                  const absTime = streamStartOffsetRef.current + (vid?.currentTime || 0);
+                                  const isUnseekableLiveFrag = Boolean(vid && !Number.isFinite(vid.duration));
+                                  if (isUnseekableLiveFrag && absTime >= 1) {
+                                    const anchor = Math.floor(absTime);
+                                    pendingSeekTimeRef.current = null;
+                                    streamStartOffsetRef.current = anchor;
+                                    setStreamStartOffsetSec(anchor);
+                                  } else {
+                                    pendingSeekTimeRef.current = absTime > 0.4 ? absTime : null;
+                                    streamStartOffsetRef.current = 0;
+                                    setStreamStartOffsetSec(0);
+                                  }
+                                  autoRetriedStreamRef.current = '';
+                                  nativeLoadedRef.current = false;
+                                  setActualVideoQuality(null);
+                                  setStreamError(false);
+                                  setPlayerBuffering(true);
+                                  setStreamRetryTick(0);
+                                  setStreamQuality(opt.id);
+                                }
+                                try {
+                                  localStorage.setItem('nova_watch_stream_quality', opt.id);
+                                } catch {}
+                                closeWatchSettingsMenu();
+                                onShowToast?.(`Switching video quality to ${opt.id}...`, 'info');
+                              }}
+                              className="w-full flex items-center justify-between gap-3 px-3 py-3 rounded-2xl hover:bg-white/10 transition-colors cursor-pointer text-left"
+                            >
+                              <div>
+                                <p className="text-sm font-semibold text-white">{opt.label}</p>
+                                <p className="text-[11px] text-zinc-400">{opt.desc}</p>
+                              </div>
+                              {active && <i className="fa-solid fa-check text-white text-sm"></i>}
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
-                  {playbackSpeed > 2.0 && !useOfflinePlayback && (
-                    <button
-                      type="button"
-                      data-testid="watch-speed-offline-upgrade-btn"
-                      onClick={() => {
-                        if (isActiveDownloaded) {
-                          const liveSec = playerTimeRef.current || lastConfirmedYtTimeRef.current || playbackTimeSec;
-                          if (liveSec > 0.4) {
-                            pendingSeekTimeRef.current = liveSec;
-                          }
-                          loadOfflineBlobForVideo(activeVideo.videoId).then((ok) => {
-                            if (ok) {
-                              setUseOfflinePlayback(true);
-                              onShowToast?.(`Switched to native smooth ${playbackSpeed}x offline player`, 'success');
-                            }
-                          });
-                        } else {
-                          openDownloadQualityPrompt(activeVideo, 'offline');
-                        }
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10.5px] font-bold flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
-                    >
-                      <i className={`fa-solid ${isActiveDownloaded ? 'fa-bolt' : 'fa-download'} text-[10px]`}></i>
-                      <span>
-                        {isActiveDownloaded
-                          ? `Use Offline ${playbackSpeed}x`
-                          : `Download for Smooth ${playbackSpeed}x`}
-                      </span>
-                    </button>
-                  )}
                 </div>
               )}
             </div>
@@ -3923,6 +4473,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
                 <div className="flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
+                    data-testid="watch-player-settings-toggle"
+                    onClick={() => openWatchSettingsMenu('main')}
+                    className="min-h-[38px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <i className="fa-solid fa-gear text-xs"></i>
+                    <span>
+                      Settings ({playbackSpeed === 0 ? 'Paused' : `${Number(playbackSpeed.toFixed(2))}x`})
+                    </span>
+                  </button>
+                  {!isEmbedOnlyVideoId(activeVideo.videoId) && (
+                  <>
+                  <button
+                    type="button"
                     data-testid="watch-player-download-btn"
                     onClick={() => {
                       if (activeDownloadProgress !== undefined) {
@@ -3933,10 +4496,14 @@ export const WatchView: React.FC<WatchViewProps> = ({
                           if (liveSec > 0.4) {
                             pendingSeekTimeRef.current = liveSec;
                           }
+                          nativeLoadedRef.current = false;
+                          setPlayerEngine('native');
+                          playerEngineRef.current = 'native';
+                          setYtStartAnchorSec(Math.floor(liveSec || 0));
                           setUseOfflinePlayback(false);
                           revokeActiveOfflineUrl();
                         } else {
-                          const liveSec = playerTimeRef.current || lastConfirmedYtTimeRef.current || playbackTimeSec;
+                          const liveSec = offlineVideoRef.current?.currentTime || playerTimeRef.current || playbackTimeSec;
                           if (liveSec > 0.4) {
                             pendingSeekTimeRef.current = liveSec;
                           }
@@ -4007,6 +4574,8 @@ export const WatchView: React.FC<WatchViewProps> = ({
                     <i className={`fa-solid ${isActiveExporting ? 'fa-xmark' : 'fa-file-arrow-down'} text-xs`}></i>
                     <span>{isActiveExporting ? 'Cancel Save' : 'Save .mp4'}</span>
                   </button>
+                  </>
+                  )}
 
                   <button
                     type="button"
@@ -4054,7 +4623,7 @@ export const WatchView: React.FC<WatchViewProps> = ({
             {loading && effectiveOnline ? (
               <div className="py-10 text-center text-xs text-zinc-500 flex flex-col items-center gap-2">
                 <i className="fa-solid fa-circle-notch fa-spin text-lg text-red-500"></i>
-                <span>Loading YouTube queue...</span>
+                <span>Loading video queue...</span>
               </div>
             ) : (
               <div className="space-y-2 max-h-[580px] overflow-y-auto pr-0.5">
@@ -4438,6 +5007,19 @@ export const WatchView: React.FC<WatchViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* VIEW 6: NOVA MUSIFY SECTION (Mounted once opened so music continues in background flow) */}
+      {(hasOpenedMusify || viewMode === 'musify') && (
+        <div className={viewMode === 'musify' ? 'block' : 'hidden'}>
+          <NovaMusifyView
+            currentUser={currentUser}
+            isOnline={effectiveOnline}
+            externalPauseTick={musifyExternalPauseTick}
+            onMusifyPlaybackStart={pauseWatchVideoForMusify}
+            onShowToast={onShowToast}
+          />
         </div>
       )}
     </section>

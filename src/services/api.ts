@@ -1547,11 +1547,12 @@ export const api = {
     return [uid];
   },
 
-  async searchMusic(query: string): Promise<MusicTrack[]> {
+  async searchMusic(query: string, page = 1): Promise<MusicTrack[]> {
     const q = query.trim();
     if (!q) return [];
     try {
-      const res = await apiFetch(`/api/music/search?q=${encodeURIComponent(q)}`);
+      const qs = new URLSearchParams({ q, page: String(Math.max(1, Math.floor(page))) });
+      const res = await apiFetch(`/api/music/search?${qs.toString()}`);
       const result = await parseSafeJson(res);
       if (result.ok && Array.isArray(result.data?.tracks)) {
         return result.data.tracks;
@@ -1593,6 +1594,130 @@ export const api = {
       }
     } catch {}
     return { tracks: [], totalTracks: 0, filteredTotal: 0, hasMore: false, genreCounts: {} };
+  },
+
+  async getMusifyArtists(params: { q?: string; genre?: string; limit?: number } = {}): Promise<{
+    artists: Array<{ name: string; trackCount: number; primaryGenre: string; cover: string }>;
+    total: number;
+  }> {
+    try {
+      const qs = new URLSearchParams();
+      if (params.q) qs.set('q', params.q);
+      if (params.genre) qs.set('genre', params.genre);
+      if (typeof params.limit === 'number') qs.set('limit', String(params.limit));
+      const res = await apiFetch(`/api/music/artists?${qs.toString()}`);
+      const result = await parseSafeJson(res);
+      if (result.ok && Array.isArray(result.data?.artists)) {
+        return {
+          artists: result.data.artists,
+          total: Number(result.data.total || result.data.artists.length)
+        };
+      }
+    } catch {}
+    return { artists: [], total: 0 };
+  },
+
+  async getMusifyFeed(params: {
+    artists?: string[];
+    likedIds?: string[];
+    genre?: string;
+    limit?: number;
+  } = {}): Promise<{
+    tracks: MusicTrack[];
+    artistMixes: Array<{ artist: string; cover: string; trackCount: number; tracks: MusicTrack[] }>;
+    totalCatalog: number;
+  }> {
+    try {
+      const qs = new URLSearchParams();
+      if (params.artists && params.artists.length > 0) qs.set('artists', params.artists.join(','));
+      if (params.likedIds && params.likedIds.length > 0) qs.set('likedIds', params.likedIds.join(','));
+      if (params.genre) qs.set('genre', params.genre);
+      if (typeof params.limit === 'number') qs.set('limit', String(params.limit));
+      const res = await apiFetch(`/api/music/musify-feed?${qs.toString()}`);
+      const result = await parseSafeJson(res);
+      if (result.ok && Array.isArray(result.data?.tracks)) {
+        return {
+          tracks: result.data.tracks,
+          artistMixes: Array.isArray(result.data.artistMixes) ? result.data.artistMixes : [],
+          totalCatalog: Number(result.data.totalCatalog || result.data.tracks.length)
+        };
+      }
+    } catch {}
+    return { tracks: [], artistMixes: [], totalCatalog: 0 };
+  },
+
+  async getMusifyProfile(uid: string): Promise<{
+    favoriteArtists: string[];
+    likedTrackIds: string[];
+    likedTracks: MusicTrack[];
+    playlists: any[];
+    recentlyPlayed: MusicTrack[];
+    onboardingCompleted: boolean;
+  } | null> {
+    if (!uid) return null;
+    try {
+      const res = await apiFetch(`/api/musify/profile?uid=${encodeURIComponent(uid)}`);
+      const result = await parseSafeJson(res);
+      if (result.ok && result.data?.profile) {
+        return result.data.profile;
+      }
+    } catch {}
+    return null;
+  },
+
+  async saveMusifyProfile(
+    uid: string,
+    payload: {
+      favoriteArtists?: string[];
+      likedTrackIds?: string[];
+      likedTracks?: MusicTrack[];
+      playlists?: any[];
+      recentlyPlayed?: MusicTrack[];
+      onboardingCompleted?: boolean;
+    }
+  ): Promise<boolean> {
+    if (!uid) return false;
+    try {
+      const res = await apiFetch('/api/musify/profile', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid, ...payload })
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+
+  getMusifyAudioStreamUrl(
+    rawUrl: string,
+    download = false,
+    filename?: string,
+    meta?: { title?: string; artist?: string }
+  ): string {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    if (clean.startsWith('blob:') || clean.startsWith('data:') || clean.startsWith('/audio/') || clean.startsWith('/uploads/')) {
+      return clean;
+    }
+    const qs = new URLSearchParams();
+    if (clean.startsWith('nova-ref://')) {
+      const refId = clean.slice('nova-ref://'.length).split(/[?#]/)[0].trim();
+      qs.set('ref', refId);
+      if (meta?.title) qs.set('title', meta.title);
+      if (meta?.artist) qs.set('artist', meta.artist);
+    } else if (/^https?:\/\//i.test(clean)) {
+      qs.set('url', clean);
+    } else {
+      return clean;
+    }
+    if (download) qs.set('download', '1');
+    if (filename) qs.set('filename', filename);
+    return resolveApiUrl(
+      `/api/music/stream?${qs.toString()}`,
+      typeof window !== 'undefined' ? window.location.protocol : '',
+      getSavedApiOrigin()
+    );
   },
 
   async uploadAudio(file: File, durationSec?: number): Promise<{ url: string; duration?: number } | null> {
@@ -2831,13 +2956,13 @@ export const api = {
         prepPct = 45;
         onProgress?.(prepPct);
       } else {
-        // Poll server status until cached MP4 is ready (up to ~360s for long videos)
+        // Poll server status quickly until cached MP4 is ready (up to ~360s for long videos)
         const deadline = Date.now() + 360000;
         let idleCount = 0;
         let ready = false;
         while (Date.now() < deadline) {
           if (signal?.aborted) throw createAbortErr();
-          await abortableWait(1100);
+          await abortableWait(400);
           if (signal?.aborted) throw createAbortErr();
 
           const stRes = await apiFetch(statusEndpoint, { signal }).catch((err: any) => {
@@ -2916,113 +3041,138 @@ export const api = {
         }
       }
 
-      // Phase 2: Chunked 8 MiB HTTP Range download (stays strictly below Cloud Run 32 MiB single-response cap)
-      const CHUNK_SIZE = 8 * 1024 * 1024;
-      const chunks: BlobPart[] = [];
-      let offset = 0;
-
-      while (offset < sizeBytes) {
-        if (signal?.aborted) throw createAbortErr();
-        const end = Math.min(sizeBytes - 1, offset + CHUNK_SIZE - 1);
-        let chunkBuf: ArrayBuffer | null = null;
-        let fullFallbackBlob: Blob | null = null;
-        let chunkErrMsg = 'Could not transfer video chunk.';
-
-        for (let retry = 0; retry < 3; retry++) {
-          if (signal?.aborted) throw createAbortErr();
-          try {
-            const chunkRes = await apiFetch(downloadEndpoint, {
-              headers: { Range: `bytes=${offset}-${end}` },
-              signal
-            });
-            const cType = String(chunkRes.headers.get('content-type') || '').toLowerCase();
-            if (cType.includes('text/html') || cType.includes('application/json')) {
-              const parsedErr = await parseSafeJson<any>(chunkRes);
-              if (parsedErr.data?.error) chunkErrMsg = String(parsedErr.data.error);
-              if (chunkRes.status >= 400 && chunkRes.status < 500 && !parsedErr.isHtml) {
-                throw new Error(chunkErrMsg);
-              }
-              await abortableWait(700 * (retry + 1));
-              continue;
-            }
-            if (!chunkRes.ok && chunkRes.status !== 206) {
-              chunkErrMsg = `Download interrupted (HTTP ${chunkRes.status}).`;
-              if (chunkRes.status >= 500) {
-                await abortableWait(700 * (retry + 1));
-                continue;
-              }
-              throw new Error(chunkErrMsg);
-            }
-
-            const srcHdr = chunkRes.headers.get('X-Nova-Download-Source');
-            if (srcHdr && srcHdr !== 'youtube-direct') {
-              throw new Error('Only authentic original video streams can be saved for offline playback.');
-            }
-            const hdrPack = Number(chunkRes.headers.get('X-Nova-Offline-Pack-Version') || 0);
-            if (hdrPack > 0) packVersion = hdrPack;
-            const hdrDur = Number(chunkRes.headers.get('X-Nova-Audio-Duration') || 0);
-            if (hdrDur > 0) durationSeconds = hdrDur;
-            const hdrQuality = chunkRes.headers.get('X-Nova-Video-Quality');
-            if (hdrQuality) {
-              resolvedQuality = normalizeWatchDownloadQuality(hdrQuality, resolvedQuality);
-            }
-
-            if (chunkRes.status === 200 && offset === 0) {
-              // Proxy stripped Range or returned full file cleanly
-              fullFallbackBlob = await chunkRes.blob();
-              break;
-            }
-
-            const ab = await chunkRes.arrayBuffer();
-            const expectedLen = end - offset + 1;
-            if (ab.byteLength <= 0 || (ab.byteLength < expectedLen && offset + ab.byteLength < sizeBytes)) {
-              chunkErrMsg = 'Received incomplete video chunk.';
-              await abortableWait(600 * (retry + 1));
-              continue;
-            }
-            chunkBuf = ab;
-            break;
-          } catch (err: any) {
-            if (signal?.aborted || err?.name === 'AbortError') throw createAbortErr();
-            chunkErrMsg = err?.message || chunkErrMsg;
-            if (retry < 2) {
-              await abortableWait(700 * (retry + 1));
-              continue;
-            }
-          }
-        }
-
-        if (signal?.aborted) throw createAbortErr();
-
-        if (fullFallbackBlob) {
-          if (fullFallbackBlob.size <= 16384) {
-            throw new Error('Downloaded video file was empty or incomplete.');
-          }
-          onProgress?.(100);
-          return {
-            blob: fullFallbackBlob.type === 'video/mp4'
-              ? fullFallbackBlob
-              : new Blob([fullFallbackBlob], { type: 'video/mp4' }),
-            source: 'youtube-direct',
-            quality: resolvedQuality,
-            packVersion,
-            durationSeconds
-          };
-        }
-
-        if (!chunkBuf) {
-          throw new Error(chunkErrMsg);
-        }
-
-        chunks.push(chunkBuf);
-        offset += chunkBuf.byteLength;
-        const pct = Math.min(99, Math.max(46, 46 + Math.round((offset / sizeBytes) * 53)));
-        onProgress?.(pct);
+      // Phase 2: Concurrent 4 MiB HTTP Range download (saturates bandwidth & stays well below Cloud Run 32 MiB cap)
+      const CHUNK_SIZE = 4 * 1024 * 1024;
+      const chunkRanges: Array<{ index: number; start: number; end: number }> = [];
+      for (let off = 0, idx = 0; off < sizeBytes; off += CHUNK_SIZE, idx++) {
+        chunkRanges.push({
+          index: idx,
+          start: off,
+          end: Math.min(sizeBytes - 1, off + CHUNK_SIZE - 1)
+        });
       }
 
-      if (signal?.aborted) throw createAbortErr();
+      const chunks: Array<ArrayBuffer | undefined> = new Array(chunkRanges.length);
+      let fullFallbackBlob: Blob | null = null;
+      let downloadedBytes = 0;
+      let nextJobIdx = 0;
+      let fatalError: Error | null = null;
 
-      const blob = new Blob(chunks, { type: 'video/mp4' });
+      const workerCount = sizeBytes <= CHUNK_SIZE ? 1 : Math.min(3, chunkRanges.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (!signal?.aborted && !fatalError && !fullFallbackBlob) {
+            const jobIndex = nextJobIdx++;
+            if (jobIndex >= chunkRanges.length) break;
+            const { index, start, end } = chunkRanges[jobIndex];
+            let chunkBuf: ArrayBuffer | null = null;
+            let chunkErrMsg = 'Could not transfer video chunk.';
+
+            for (let retry = 0; retry < 3; retry++) {
+              if (signal?.aborted || fatalError || fullFallbackBlob) return;
+              try {
+                const chunkRes = await apiFetch(downloadEndpoint, {
+                  headers: { Range: `bytes=${start}-${end}` },
+                  signal
+                });
+                const cType = String(chunkRes.headers.get('content-type') || '').toLowerCase();
+                if (cType.includes('text/html') || cType.includes('application/json')) {
+                  const parsedErr = await parseSafeJson<any>(chunkRes);
+                  if (parsedErr.data?.error) chunkErrMsg = String(parsedErr.data.error);
+                  if (chunkRes.status >= 400 && chunkRes.status < 500 && !parsedErr.isHtml) {
+                    fatalError = new Error(chunkErrMsg);
+                    return;
+                  }
+                  await abortableWait(500 * (retry + 1));
+                  continue;
+                }
+                if (!chunkRes.ok && chunkRes.status !== 206) {
+                  chunkErrMsg = `Download interrupted (HTTP ${chunkRes.status}).`;
+                  if (chunkRes.status >= 500) {
+                    await abortableWait(500 * (retry + 1));
+                    continue;
+                  }
+                  fatalError = new Error(chunkErrMsg);
+                  return;
+                }
+
+                const srcHdr = chunkRes.headers.get('X-Nova-Download-Source');
+                if (srcHdr && srcHdr !== 'youtube-direct') {
+                  fatalError = new Error('Only authentic original video streams can be saved for offline playback.');
+                  return;
+                }
+                const hdrPack = Number(chunkRes.headers.get('X-Nova-Offline-Pack-Version') || 0);
+                if (hdrPack > 0) packVersion = hdrPack;
+                const hdrDur = Number(chunkRes.headers.get('X-Nova-Audio-Duration') || 0);
+                if (hdrDur > 0) durationSeconds = hdrDur;
+                const hdrQuality = chunkRes.headers.get('X-Nova-Video-Quality');
+                if (hdrQuality) {
+                  resolvedQuality = normalizeWatchDownloadQuality(hdrQuality, resolvedQuality);
+                }
+
+                if (chunkRes.status === 200 && index === 0) {
+                  fullFallbackBlob = await chunkRes.blob();
+                  return;
+                }
+
+                const ab = await chunkRes.arrayBuffer();
+                const expectedLen = end - start + 1;
+                if (ab.byteLength <= 0 || (ab.byteLength < expectedLen && end < sizeBytes - 1)) {
+                  chunkErrMsg = 'Received incomplete video chunk.';
+                  await abortableWait(450 * (retry + 1));
+                  continue;
+                }
+                chunkBuf = ab;
+                break;
+              } catch (err: any) {
+                if (signal?.aborted || err?.name === 'AbortError') return;
+                chunkErrMsg = err?.message || chunkErrMsg;
+                if (retry < 2) {
+                  await abortableWait(500 * (retry + 1));
+                  continue;
+                }
+              }
+            }
+
+            if (signal?.aborted) return;
+            if (fullFallbackBlob) return;
+            if (!chunkBuf) {
+              if (!fatalError) fatalError = new Error(chunkErrMsg);
+              return;
+            }
+
+            chunks[index] = chunkBuf;
+            downloadedBytes += chunkBuf.byteLength;
+            const pct = Math.min(99, Math.max(46, 46 + Math.round((downloadedBytes / sizeBytes) * 53)));
+            onProgress?.(pct);
+          }
+        })
+      );
+
+      if (signal?.aborted) throw createAbortErr();
+      if (fatalError) throw fatalError;
+
+      if (fullFallbackBlob) {
+        const fbBlob: Blob = fullFallbackBlob;
+        if (fbBlob.size <= 16384) {
+          throw new Error('Downloaded video file was empty or incomplete.');
+        }
+        onProgress?.(100);
+        return {
+          blob: fbBlob.type === 'video/mp4' ? fbBlob : new Blob([fbBlob], { type: 'video/mp4' }),
+          source: 'youtube-direct',
+          quality: resolvedQuality,
+          packVersion,
+          durationSeconds
+        };
+      }
+
+      const orderedParts = chunks.filter((c): c is ArrayBuffer => Boolean(c));
+      if (orderedParts.length !== chunkRanges.length) {
+        throw new Error('Downloaded video chunks were incomplete. Please retry.');
+      }
+
+      const blob = new Blob(orderedParts, { type: 'video/mp4' });
       if (blob.size <= 16384) {
         throw new Error('Downloaded video file was empty or incomplete.');
       }
@@ -3033,19 +3183,32 @@ export const api = {
     }
   },
 
-  getWatchStreamUrl(video: {
-    videoId: string;
-    title?: string;
-    channel?: string;
-    isShort?: boolean;
-    thumb?: string;
-  }): string {
+  getWatchStreamUrl(
+    video: {
+      videoId: string;
+      title?: string;
+      channel?: string;
+      isShort?: boolean;
+      thumb?: string;
+    },
+    quality: WatchDownloadQuality = '720p',
+    startSec = 0,
+    fastLive = true
+  ): string {
+    const safeQuality = normalizeWatchDownloadQuality(quality, '720p');
     const params = new URLSearchParams({
       title: String(video.title || ''),
       channel: String(video.channel || ''),
       isShort: video.isShort ? '1' : '0',
-      thumb: String(video.thumb || '')
+      thumb: String(video.thumb || ''),
+      quality: safeQuality
     });
+    if (startSec > 0) {
+      params.set('start', String(Math.floor(startSec)));
+    }
+    if (fastLive) {
+      params.set('fast', '1');
+    }
     return resolveApiUrl(
       `/api/youtube/stream/${encodeURIComponent(video.videoId)}?${params.toString()}`,
       typeof window !== 'undefined' ? window.location.protocol : '',
@@ -3129,7 +3292,7 @@ export const api = {
     query: string,
     uid?: string,
     history?: Array<{ role: 'user' | 'assistant'; text: string }>
-  ): Promise<{ query: string; answer: string; sources: AiGroundingSource[] }> {
+  ): Promise<{ query: string; answer: string; sources: AiGroundingSource[]; followUps: string[] }> {
     const res = await apiFetch('/api/ai/web-search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -3142,7 +3305,10 @@ export const api = {
     return {
       query: String(result.data?.query || query),
       answer: String(result.data?.answer || ''),
-      sources: Array.isArray(result.data?.sources) ? result.data.sources : []
+      sources: Array.isArray(result.data?.sources) ? result.data.sources : [],
+      followUps: Array.isArray(result.data?.followUps)
+        ? result.data.followUps.map((f: any) => String(f || '').trim()).filter(Boolean).slice(0, 4)
+        : []
     };
   },
 

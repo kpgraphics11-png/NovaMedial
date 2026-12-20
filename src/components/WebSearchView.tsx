@@ -25,6 +25,11 @@ import {
   upsertRecentQuery
 } from '../utils/socialLogic.ts';
 import { useBackInterceptor } from '../utils/backNavigation.ts';
+import {
+  extractHostnameLabel,
+  parseInlineMarkdown,
+  parseSafeMarkdown
+} from '../utils/safeMarkdown.ts';
 
 interface WebSearchViewProps {
   currentUser?: User | null;
@@ -179,6 +184,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
   const [aiModeEnabled, setAiModeEnabled] = useState(false);
   const [aiResponse, setAiResponse] = useState<string>('');
   const [aiSources, setAiSources] = useState<AiGroundingSource[]>([]);
+  const [aiFollowUps, setAiFollowUps] = useState<string[]>([]);
+  const [aiCopied, setAiCopied] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiFollowUpInput, setAiFollowUpInput] = useState('');
   const [aiHistory, setAiHistory] = useState<Array<{ role: 'user' | 'assistant'; text: string }>>([]);
@@ -485,6 +492,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
       if (seqId !== undefined && seqId !== searchSeqRef.current) return;
       setAiResponse(res.answer);
       setAiSources(res.sources || []);
+      setAiFollowUps(res.followUps || []);
       const baseHist = followUpHistory || [];
       setAiHistory([
         ...baseHist,
@@ -526,6 +534,8 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
     setRelatedSearches([]);
     setAiResponse('');
     setAiSources([]);
+    setAiFollowUps([]);
+    setAiCopied(false);
     setAiError(null);
     setAiHistory([]);
     setAiLoading(false);
@@ -888,21 +898,11 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
         <>
           <span
             data-testid="web-search-mode-badge"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-zinc-100 dark:bg-[#202124] border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-zinc-700 dark:text-zinc-200"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-50 dark:bg-emerald-500/12 border border-emerald-200 dark:border-emerald-500/25 text-xs font-medium text-emerald-700 dark:text-emerald-300"
           >
-            <i className="fa-solid fa-user-secret text-[11px] text-zinc-500"></i>
-            <span>Without Email</span>
+            <i className="fa-solid fa-globe text-[11px]"></i>
+            <span>Open Search · No sign-in</span>
           </span>
-          {onRequestSignIn && (
-            <button
-              type="button"
-              data-testid="web-search-signin-btn"
-              onClick={onRequestSignIn}
-              className="px-4 py-1.5 rounded-full bg-[#1a73e8] hover:bg-[#1765cc] text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Sign in
-            </button>
-          )}
         </>
       ) : (
         <>
@@ -1485,7 +1485,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                 { id: 'all' as const, label: 'All', icon: 'fa-solid fa-magnifying-glass' },
                 { id: 'ai' as const, label: 'AI Mode', icon: 'fa-solid fa-wand-magic-sparkles' },
                 { id: 'images' as const, label: 'Images', icon: 'fa-regular fa-images' },
-                { id: 'videos' as const, label: 'Videos', icon: 'fa-brands fa-youtube' },
+                { id: 'videos' as const, label: 'Videos', icon: 'fa-solid fa-play' },
                 { id: 'news' as const, label: 'News', icon: 'fa-regular fa-newspaper' },
                 { id: 'books' as const, label: 'Books', icon: 'fa-solid fa-book' },
                 { id: 'maps' as const, label: 'Maps', icon: 'fa-solid fa-location-dot' }
@@ -2104,30 +2104,54 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                   </>
                 )}
 
-                {/* Google AI Mode Overview Card */}
+                {/* AI Mode Overview Card */}
                 {(activeFilter === 'ai' || (activeFilter === 'all' && (aiLoading || aiResponse || aiError))) && (
                   <div
                     data-testid="web-ai-mode-card"
-                    className="bg-gradient-to-br from-indigo-50 via-white to-blue-50 dark:from-[#14172b] dark:via-[#17171a] dark:to-[#101c2e] rounded-2xl border border-indigo-400/35 p-5 space-y-3"
+                    className="bg-gradient-to-br from-indigo-50 via-white to-blue-50 dark:from-[#14172b] dark:via-[#17171a] dark:to-[#101c2e] rounded-2xl border border-indigo-400/35 p-4 sm:p-5 space-y-3.5 shadow-sm"
                   >
-                    <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2">
-                        <span className="w-6 h-6 rounded-lg bg-[#1a73e8] text-white flex items-center justify-center text-[11px]">
+                        <span className="w-7 h-7 rounded-xl bg-gradient-to-br from-[#1a73e8] to-indigo-600 text-white flex items-center justify-center text-xs shadow-sm">
                           <i className="fa-solid fa-wand-magic-sparkles"></i>
                         </span>
-                        <span className="text-xs font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
-                          AI Overview
-                        </span>
+                        <div>
+                          <span className="text-xs font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300 block leading-none">
+                            AI Mode Overview
+                          </span>
+                          <span className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
+                            Live Web Grounded · Instant Answers
+                          </span>
+                        </div>
                       </div>
-                      <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
-                        Live Web Grounded
-                      </span>
+                      {!aiLoading && aiResponse && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(aiResponse).catch(() => {});
+                            setAiCopied(true);
+                            onShowToast('AI answer copied!', 'info');
+                            setTimeout(() => setAiCopied(false), 1800);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-zinc-900/80 border border-zinc-200 dark:border-zinc-700 text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 hover:border-indigo-400 flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <i className={`fa-solid ${aiCopied ? 'fa-check text-emerald-500' : 'fa-copy'} text-[10px]`}></i>
+                          <span>{aiCopied ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      )}
                     </div>
 
                     {aiLoading ? (
-                      <div className="flex items-center gap-2.5 text-xs text-zinc-600 dark:text-zinc-300 py-2">
-                        <i className="fa-solid fa-spinner fa-spin text-indigo-500"></i>
-                        <span>Generating AI Overview &amp; verifying live web sources...</span>
+                      <div className="space-y-2.5 py-2">
+                        <div className="flex items-center gap-2 text-xs font-medium text-indigo-600 dark:text-indigo-300">
+                          <i className="fa-solid fa-spinner fa-spin"></i>
+                          <span>Searching live web &amp; preparing AI answer...</span>
+                        </div>
+                        <div className="space-y-2 animate-pulse">
+                          <div className="h-3.5 w-11/12 bg-indigo-200/50 dark:bg-zinc-800 rounded"></div>
+                          <div className="h-3.5 w-4/5 bg-indigo-200/50 dark:bg-zinc-800 rounded"></div>
+                          <div className="h-3.5 w-3/4 bg-indigo-200/50 dark:bg-zinc-800 rounded"></div>
+                        </div>
                       </div>
                     ) : aiError ? (
                       <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-700 dark:text-amber-300 flex items-center justify-between gap-2 flex-wrap">
@@ -2143,26 +2167,159 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                       </div>
                     ) : (
                       <>
-                        <div className="text-sm text-zinc-800 dark:text-zinc-100 leading-relaxed whitespace-pre-wrap">
-                          {aiResponse}
+                        <div className="space-y-2.5 text-sm text-zinc-800 dark:text-zinc-100 leading-relaxed">
+                          {parseSafeMarkdown(aiResponse).map((block, bIdx) => {
+                            const renderInline = (text: string) =>
+                              parseInlineMarkdown(text).map((tok, tIdx) => {
+                                if (tok.type === 'bold') {
+                                  return (
+                                    <strong key={tIdx} className="font-semibold text-zinc-950 dark:text-white">
+                                      {tok.text}
+                                    </strong>
+                                  );
+                                }
+                                if (tok.type === 'italic') {
+                                  return (
+                                    <em key={tIdx} className="italic">
+                                      {tok.text}
+                                    </em>
+                                  );
+                                }
+                                if (tok.type === 'code') {
+                                  return (
+                                    <code
+                                      key={tIdx}
+                                      className="px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800 font-mono text-[12px] text-indigo-700 dark:text-indigo-300"
+                                    >
+                                      {tok.text}
+                                    </code>
+                                  );
+                                }
+                                if (tok.type === 'link') {
+                                  return (
+                                    <button
+                                      key={tIdx}
+                                      type="button"
+                                      onClick={() => openInAppLink(tok.url, tok.text)}
+                                      className="text-[#1a0dab] dark:text-[#8ab4f8] underline underline-offset-2 hover:opacity-80 cursor-pointer"
+                                    >
+                                      {tok.text}
+                                    </button>
+                                  );
+                                }
+                                return <React.Fragment key={tIdx}>{tok.text}</React.Fragment>;
+                              });
+
+                            if (block.type === 'heading') {
+                              return (
+                                <h3
+                                  key={bIdx}
+                                  className={`${
+                                    block.level === 1 ? 'text-base' : 'text-[14px]'
+                                  } font-bold text-zinc-950 dark:text-white pt-1`}
+                                >
+                                  {renderInline(block.text)}
+                                </h3>
+                              );
+                            }
+                            if (block.type === 'ul') {
+                              return (
+                                <ul key={bIdx} className="list-disc pl-5 space-y-1.5 marker:text-indigo-500">
+                                  {block.items.map((item, iIdx) => (
+                                    <li key={iIdx}>{renderInline(item)}</li>
+                                  ))}
+                                </ul>
+                              );
+                            }
+                            if (block.type === 'ol') {
+                              return (
+                                <ol key={bIdx} className="list-decimal pl-5 space-y-1.5 marker:font-semibold marker:text-indigo-600 dark:marker:text-indigo-400">
+                                  {block.items.map((item, iIdx) => (
+                                    <li key={iIdx}>{renderInline(item)}</li>
+                                  ))}
+                                </ol>
+                              );
+                            }
+                            if (block.type === 'blockquote') {
+                              return (
+                                <blockquote
+                                  key={bIdx}
+                                  className="border-l-2 border-indigo-400 pl-3 py-0.5 text-zinc-700 dark:text-zinc-300 italic"
+                                >
+                                  {renderInline(block.text)}
+                                </blockquote>
+                              );
+                            }
+                            if (block.type === 'code_block') {
+                              return (
+                                <pre
+                                  key={bIdx}
+                                  className="p-3 rounded-xl bg-zinc-950 text-zinc-100 text-xs font-mono overflow-x-auto"
+                                >
+                                  <code>{block.code}</code>
+                                </pre>
+                              );
+                            }
+                            return <p key={bIdx}>{renderInline(block.text)}</p>;
+                          })}
                         </div>
 
                         {aiSources.length > 0 && (
-                          <div className="pt-2 border-t border-indigo-200/60 dark:border-zinc-800 space-y-1.5">
+                          <div className="pt-2.5 border-t border-indigo-200/60 dark:border-zinc-800 space-y-2">
                             <p className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                              Verified Web Sources
+                              Verified Web Sources ({aiSources.length})
                             </p>
-                            <div className="flex flex-wrap gap-2">
-                              {aiSources.map((src, i) => (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                              {aiSources.map((src, i) => {
+                                const host = extractHostnameLabel(src.uri);
+                                return (
+                                  <button
+                                    key={`${src.uri}-${i}`}
+                                    type="button"
+                                    data-testid={`ai-source-link-${i}`}
+                                    onClick={() => openInAppLink(src.uri, src.title)}
+                                    className="text-left p-2.5 rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 hover:border-indigo-500 transition-colors cursor-pointer flex items-start gap-2 min-w-0"
+                                  >
+                                    <img
+                                      src={`https://www.google.com/s2/favicons?sz=32&domain=${encodeURIComponent(host)}`}
+                                      alt=""
+                                      className="w-4 h-4 rounded-sm mt-0.5 shrink-0"
+                                    />
+                                    <div className="min-w-0 flex-1">
+                                      <p className="text-[11px] font-semibold text-zinc-900 dark:text-zinc-100 line-clamp-1">
+                                        {src.title || host}
+                                      </p>
+                                      <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                                        {host}
+                                      </p>
+                                    </div>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {aiFollowUps.length > 0 && (
+                          <div className="pt-2 space-y-1.5">
+                            <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                              Suggested Follow-ups
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              {aiFollowUps.map((fq, idx) => (
                                 <button
-                                  key={`${src.uri}-${i}`}
+                                  key={`${fq}-${idx}`}
                                   type="button"
-                                  data-testid={`ai-source-link-${i}`}
-                                  onClick={() => openInAppLink(src.uri, src.title)}
-                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs font-medium text-[#1a0dab] dark:text-[#8ab4f8] hover:border-blue-500 transition-colors cursor-pointer"
+                                  data-testid={`ai-followup-chip-${idx}`}
+                                  disabled={aiLoading}
+                                  onClick={() => {
+                                    setQuery(fq);
+                                    setSubmittedQuery(fq);
+                                    runAiModeSearch(fq, aiHistory);
+                                  }}
+                                  className="px-3 py-1.5 rounded-full bg-white/90 dark:bg-zinc-900 border border-indigo-200 dark:border-zinc-700 text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors cursor-pointer text-left"
                                 >
-                                  <i className="fa-solid fa-link text-[10px]"></i>
-                                  <span className="truncate max-w-[200px]">{src.title}</span>
+                                  {fq}
                                 </button>
                               ))}
                             </div>
@@ -2175,7 +2332,7 @@ export const WebSearchView: React.FC<WebSearchViewProps> = ({
                             value={aiFollowUpInput}
                             onChange={(e) => setAiFollowUpInput(e.target.value)}
                             placeholder="Ask a follow-up in AI Mode..."
-                            className="flex-1 px-3 py-2 rounded-full bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            className="flex-1 px-3.5 py-2.5 rounded-full bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
                           />
                           <button
                             type="submit"

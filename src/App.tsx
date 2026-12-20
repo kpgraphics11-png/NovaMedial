@@ -53,6 +53,7 @@ import {
   readLastUpdateAttempt,
   shouldAutoUpdateToBuild
 } from './utils/appUpdater.ts';
+import { registerWatchDownloadToast } from './utils/watchDownloadManager.ts';
 
 interface ToastItem {
   id: string;
@@ -252,6 +253,11 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 4000);
   };
+
+  useEffect(() => {
+    registerWatchDownloadToast(showToast);
+    return () => registerWatchDownloadToast(null);
+  }, []);
 
   const executeAutoDownloadIfNeeded = (reqs: DownloadRequestItem[], uid: string) => {
     for (const r of reqs) {

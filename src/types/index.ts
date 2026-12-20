@@ -396,6 +396,7 @@ export interface YouTubeVideoItem {
   thumb: string;
   category?: string;
   isShort?: boolean;
+  embedUrl?: string;
 }
 
 export interface YouTubeChannelItem {

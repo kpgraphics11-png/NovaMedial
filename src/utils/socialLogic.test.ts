@@ -3199,7 +3199,8 @@ import {
   getWatchQualityOrder,
   parseWatchLengthToSeconds,
   estimateWatchDownloadSizeLabel,
-  selectYouTubeVideoFormatForQuality
+  selectYouTubeVideoFormatForQuality,
+  detectWatchActualQualityLabel
 } from './socialLogic.ts';
 
 test('Watch download quality helpers normalize quality inputs, order fallbacks safely, and estimate file sizes', () => {
@@ -3533,4 +3534,314 @@ test('expanded original song catalog has >= 20,000 unique playable tracks across
   for (const g of ['haryanvi', 'bollywood', 'hollywood', 'south', 'punjabi', 'phonk']) {
     assert.ok((genreCounts[g] || 0) >= 1500, `Expected >= 1500 songs for ${g}, got ${genreCounts[g] || 0}`);
   }
+});
+
+import {
+  getWatchDownloadSnapshot,
+  isWatchDownloadActive,
+  summarizeActiveWatchDownloads
+} from './watchDownloadManager.ts';
+
+test('selectYouTubeVideoFormatForQuality supports preferProgressive for fast native playback vs exact resolution download', () => {
+  const formats = [
+    { itag: 18, url: 'https://cdn/prog-360.mp4', mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"', height: 360 }
+  ];
+  const adaptiveFormats = [
+    { itag: 135, url: 'https://cdn/adap-480.mp4', mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 480 },
+    { itag: 136, url: 'https://cdn/adap-720.mp4', mimeType: 'video/mp4; codecs="avc1.4d401f"', height: 720 },
+    { itag: 140, url: 'https://cdn/audio.m4a', mimeType: 'audio/mp4; codecs="mp4a.40.2"' }
+  ];
+
+  // Streaming mode prefers instant progressive combined MP4
+  const streamPick = selectYouTubeVideoFormatForQuality({
+    formats,
+    adaptiveFormats,
+    quality: '480p',
+    preferProgressive: true
+  });
+  assert.equal(streamPick?.url, 'https://cdn/prog-360.mp4');
+  assert.equal(streamPick?.actualHeight, 360);
+
+  // Download mode preserves exact requested 480p / 720p quality with separate audio
+  const downloadPick = selectYouTubeVideoFormatForQuality({
+    formats,
+    adaptiveFormats,
+    quality: '480p',
+    preferProgressive: false
+  });
+  assert.equal(downloadPick?.url, 'https://cdn/adap-480.mp4');
+  assert.equal(downloadPick?.audioUrl, 'https://cdn/audio.m4a');
+  assert.equal(downloadPick?.actualHeight, 480);
+});
+
+test('getWatchSpeedHudDisplay reports smooth native >2x speeds (2.25x, 2.5x, 4x) without YT skip fallback', () => {
+  for (const spd of [2.25, 2.5, 3, 3.5, 4]) {
+    const hud = getWatchSpeedHudDisplay({
+      requestedSpeed: spd,
+      useOfflinePlayback: false,
+      useNativeStream: true,
+      isPlaying: true,
+      confirmedYtRate: spd
+    });
+    assert.equal(hud.isHybridAbove2x, false);
+    assert.equal(hud.isRateSyncing, false);
+    assert.equal(hud.explanationText, null);
+    assert.ok(!hud.pillLabel.includes('Skip'));
+    assert.ok(hud.detailBadge.includes('Native'));
+  }
+});
+
+test('watchDownloadManager summarizes active downloads and stays decoupled from component lifecycle', () => {
+  assert.deepEqual(summarizeActiveWatchDownloads([]), {
+    count: 0,
+    averageProgress: 0,
+    primaryTitle: ''
+  });
+
+  const summary = summarizeActiveWatchDownloads([
+    {
+      videoId: 'vid1',
+      title: 'First Video',
+      channel: 'NOVA',
+      mode: 'offline',
+      quality: '720p',
+      progress: 40,
+      startedAt: 100
+    },
+    {
+      videoId: 'vid2',
+      title: 'Second Video',
+      channel: 'NOVA',
+      mode: 'export',
+      quality: '1080p',
+      progress: 80,
+      startedAt: 200
+    }
+  ]);
+  assert.deepEqual(summary, {
+    count: 2,
+    averageProgress: 60,
+    primaryTitle: 'First Video'
+  });
+
+  const snap = getWatchDownloadSnapshot();
+  assert.ok(Array.isArray(snap.jobs));
+  assert.equal(isWatchDownloadActive('nonexistent-id'), false);
+});
+
+test('selectYouTubeVideoFormatForQuality picks true 480p/720p/1080p on vertical Shorts and detectWatchActualQualityLabel reads decoded dims', () => {
+  const shortFormats = [
+    { itag: 18, url: 'https://cdn/short-prog-360.mp4', mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"', width: 360, height: 640 }
+  ];
+  const shortAdaptive = [
+    { itag: 135, url: 'https://cdn/short-480.mp4', mimeType: 'video/mp4; codecs="avc1.4D401E"', width: 480, height: 854, qualityLabel: '480p' },
+    { itag: 136, url: 'https://cdn/short-720.mp4', mimeType: 'video/mp4; codecs="avc1.4D401F"', width: 720, height: 1280, qualityLabel: '720p' },
+    { itag: 137, url: 'https://cdn/short-1080.mp4', mimeType: 'video/mp4; codecs="avc1.640028"', width: 1080, height: 1920, qualityLabel: '1080p' },
+    { itag: 140, url: 'https://cdn/short-audio.m4a', mimeType: 'audio/mp4; codecs="mp4a.40.2"' }
+  ];
+
+  const p480 = selectYouTubeVideoFormatForQuality({ formats: shortFormats, adaptiveFormats: shortAdaptive, quality: '480p' });
+  const p720 = selectYouTubeVideoFormatForQuality({ formats: shortFormats, adaptiveFormats: shortAdaptive, quality: '720p' });
+  const p1080 = selectYouTubeVideoFormatForQuality({ formats: shortFormats, adaptiveFormats: shortAdaptive, quality: '1080p' });
+  assert.equal(p480?.actualHeight, 480);
+  assert.equal(p480?.url, 'https://cdn/short-480.mp4');
+  assert.equal(p720?.actualHeight, 720);
+  assert.equal(p720?.url, 'https://cdn/short-720.mp4');
+  assert.equal(p1080?.actualHeight, 1080);
+  assert.equal(p1080?.url, 'https://cdn/short-1080.mp4');
+
+  assert.equal(detectWatchActualQualityLabel(1920, 1080), '1080p');
+  assert.equal(detectWatchActualQualityLabel(1280, 720), '720p');
+  assert.equal(detectWatchActualQualityLabel(720, 1280), '720p');
+  assert.equal(detectWatchActualQualityLabel(854, 480), '480p');
+  assert.equal(detectWatchActualQualityLabel(640, 360), '360p');
+});
+
+import {
+  computeWatchAudioGainConfig,
+  computeWatchGestureLevel,
+  mapWatchBrightnessPercentToVisualStyle,
+  mapWatchSwipeDeltasToVisualAxes,
+  resolveWatchSwipeGestureSide
+} from './socialLogic.ts';
+
+test('Watch swipe gestures resolve left=brightness and right=volume accurately in portrait and rotated landscape modes', () => {
+  const portraitRect = { left: 0, top: 100, width: 400, height: 225 };
+  assert.deepEqual(
+    resolveWatchSwipeGestureSide({ clientX: 90, clientY: 200, rect: portraitRect, rotateDeg: 0 }),
+    { side: 'brightness', visualHeightPx: 225 }
+  );
+  assert.deepEqual(
+    resolveWatchSwipeGestureSide({ clientX: 310, clientY: 200, rect: portraitRect, rotateDeg: 0 }),
+    { side: 'volume', visualHeightPx: 225 }
+  );
+  assert.deepEqual(
+    mapWatchSwipeDeltasToVisualAxes({ dxScreen: 4, dyScreen: -80, rotateDeg: 0 }),
+    { visualRightPx: 4, visualUpPx: 80 }
+  );
+
+  // Rotated +90deg landscape: top of screen = video's left half (brightness), rightward drag = swipe UP
+  const rotRect = { left: 0, top: 0, width: 390, height: 844 };
+  assert.deepEqual(
+    resolveWatchSwipeGestureSide({ clientX: 200, clientY: 180, rect: rotRect, rotateDeg: 90 }),
+    { side: 'brightness', visualHeightPx: 390 }
+  );
+  assert.deepEqual(
+    resolveWatchSwipeGestureSide({ clientX: 200, clientY: 660, rect: rotRect, rotateDeg: 90 }),
+    { side: 'volume', visualHeightPx: 390 }
+  );
+  assert.equal(
+    mapWatchSwipeDeltasToVisualAxes({ dxScreen: 120, dyScreen: 5, rotateDeg: 90 }).visualUpPx,
+    120
+  );
+
+  // Rotated -90deg landscape: bottom of screen = video's left half (brightness), leftward drag = swipe UP
+  assert.deepEqual(
+    resolveWatchSwipeGestureSide({ clientX: 200, clientY: 660, rect: rotRect, rotateDeg: -90 }),
+    { side: 'brightness', visualHeightPx: 390 }
+  );
+  assert.equal(
+    mapWatchSwipeDeltasToVisualAxes({ dxScreen: -110, dyScreen: 2, rotateDeg: -90 }).visualUpPx,
+    110
+  );
+
+  // Level adjustment & brightness visual style clamping (and 200% volume max)
+  assert.equal(computeWatchGestureLevel({ startPercent: 50, visualUpPx: 90, visualHeightPx: 250 }), 100);
+  assert.equal(computeWatchGestureLevel({ startPercent: 100, visualUpPx: 180, visualHeightPx: 250, maxPercent: 200 }), 200);
+  assert.equal(computeWatchGestureLevel({ startPercent: 50, visualUpPx: -120, visualHeightPx: 250 }), 0);
+
+  const neutral = mapWatchBrightnessPercentToVisualStyle(80);
+  assert.equal(neutral.cssBrightness, 1);
+  assert.equal(neutral.dimOverlayOpacity, 0);
+
+  const dimmed = mapWatchBrightnessPercentToVisualStyle(20);
+  assert.ok(dimmed.cssBrightness < 0.6 && dimmed.dimOverlayOpacity > 0.4);
+
+  const boosted = mapWatchBrightnessPercentToVisualStyle(100);
+  assert.ok(boosted.cssBrightness > 1.3 && boosted.dimOverlayOpacity === 0);
+
+  assert.deepEqual(computeWatchAudioGainConfig(65), {
+    clampedPercent: 65,
+    elementVolume: 0.65,
+    webAudioGain: 1,
+    needsWebAudioBoost: false,
+    ytVolumePercent: 65,
+    bassGainDb: 0,
+    clarityGainDb: 0,
+    limiterThresholdDb: -1.5
+  });
+  const boost200 = computeWatchAudioGainConfig(200);
+  assert.equal(boost200.clampedPercent, 200);
+  assert.equal(boost200.elementVolume, 1);
+  assert.ok(boost200.webAudioGain >= 3.0);
+  assert.equal(boost200.needsWebAudioBoost, true);
+  assert.equal(boost200.ytVolumePercent, 100);
+  assert.ok(boost200.clarityGainDb > 0 && boost200.bassGainDb > 0);
+  assert.ok(boost200.limiterThresholdDb >= -2);
+});
+
+import {
+  buildMusifyShuffleOrder,
+  clampMusicSeekTime,
+  computeMusicProgressPercent,
+  computeNextMusifyTrackIndex,
+  isSpamKaraokeArtist,
+  rankMusifyTracksByArtists,
+  resolveMusifyOnboardingCompleted,
+  splitMusifyArtistsList,
+  stepMusicSeekTime
+} from './socialLogic.ts';
+
+test('NOVA Musify splits collaborators, prioritizes favorite artists, and manages continuous flow queue', () => {
+  assert.deepEqual(splitMusifyArtistsList('Arijit Singh, Pritam & Nikhita Gandhi'), [
+    'Arijit Singh',
+    'Pritam',
+    'Nikhita Gandhi'
+  ]);
+
+  const tracks = [
+    { id: 't1', title: 'Track 1', artist: 'Someone Else', genre: 'pop', url: '/1.mp4' },
+    { id: 't2', title: 'Track 2', artist: 'Masoom Sharma, Manisha Sharma', genre: 'haryanvi', url: '/2.mp4' },
+    { id: 't3', title: 'Track 3', artist: 'Pritam, Arijit Singh', genre: 'bollywood', url: '/3.mp4' },
+    { id: 't4', title: 'Track 4', artist: 'Arijit Singh', genre: 'bollywood', url: '/4.mp4' }
+  ];
+
+  const ranked = rankMusifyTracksByArtists(tracks, ['Arijit Singh', 'Masoom Sharma'], ['t2']);
+  assert.equal(ranked[0].id, 't2');
+  assert.equal(ranked[1].id, 't4');
+  assert.equal(ranked[2].id, 't3');
+  assert.equal(ranked[3].id, 't1');
+
+  const shuffled = buildMusifyShuffleOrder(tracks, 't3');
+  assert.equal(shuffled[0].id, 't3');
+  assert.equal(shuffled.length, 4);
+
+  assert.equal(
+    computeNextMusifyTrackIndex({ currentIndex: 1, queueLength: 4, repeatMode: 'off', direction: 'next' }),
+    2
+  );
+  assert.equal(
+    computeNextMusifyTrackIndex({ currentIndex: 3, queueLength: 4, repeatMode: 'off', direction: 'next' }),
+    null
+  );
+  assert.equal(
+    computeNextMusifyTrackIndex({ currentIndex: 3, queueLength: 4, repeatMode: 'all', direction: 'next' }),
+    0
+  );
+  assert.equal(
+    computeNextMusifyTrackIndex({ currentIndex: 2, queueLength: 4, repeatMode: 'one', direction: 'next', manual: false }),
+    2
+  );
+  assert.equal(
+    computeNextMusifyTrackIndex({ currentIndex: 2, queueLength: 4, repeatMode: 'one', direction: 'next', manual: true }),
+    3
+  );
+});
+
+test('NOVA Musify seek cursor clamping/stepping, one-time onboarding persistence, and artist spam filter work', () => {
+  assert.equal(clampMusicSeekTime(-5, 240), 0);
+  assert.equal(clampMusicSeekTime(123.456, 240), 123.46);
+  assert.equal(clampMusicSeekTime(999, 240), 240);
+
+  assert.equal(stepMusicSeekTime(4, -10, 240), 0);
+  assert.equal(stepMusicSeekTime(50, 10, 240), 60);
+  assert.equal(stepMusicSeekTime(235, 10, 240), 240);
+
+  assert.equal(computeMusicProgressPercent(0, 0), 0);
+  assert.equal(computeMusicProgressPercent(60, 240), 25);
+  assert.equal(computeMusicProgressPercent(300, 240), 100);
+
+  // Never re-prompt once local or server completed, or artists already picked
+  assert.equal(
+    resolveMusifyOnboardingCompleted({
+      localCompleted: true,
+      serverCompleted: false,
+      localFavoriteArtists: [],
+      serverFavoriteArtists: []
+    }),
+    true
+  );
+  assert.equal(
+    resolveMusifyOnboardingCompleted({
+      localCompleted: false,
+      serverCompleted: false,
+      localFavoriteArtists: [],
+      serverFavoriteArtists: ['Taylor Swift']
+    }),
+    true
+  );
+  assert.equal(
+    resolveMusifyOnboardingCompleted({
+      localCompleted: false,
+      serverCompleted: false,
+      localFavoriteArtists: [],
+      serverFavoriteArtists: []
+    }),
+    false
+  );
+
+  assert.equal(isSpamKaraokeArtist('ZZang KARAOKE'), true);
+  assert.equal(isSpamKaraokeArtist('Covered Up'), true);
+  assert.equal(isSpamKaraokeArtist('The Weeknd'), false);
+  assert.equal(isSpamKaraokeArtist('Arijit Singh'), false);
 });
