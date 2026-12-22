@@ -33,6 +33,12 @@ import { CAPTION_EFFECTS, getCaptionEffectClass } from '../utils/mediaEffects.ts
 import { EditedMediaStage } from './EditedMediaStage.tsx';
 import { MediaEditorStudio } from './MediaEditorStudio.tsx';
 import { SmartVideo } from './SmartVideo.tsx';
+import { StoryStickerOverlay } from './StoryStickerOverlay.tsx';
+import {
+  getStoryStickers,
+  HIGHLIGHT_PRESETS,
+  saveHighlightForUser
+} from '../utils/superAppFeatures.ts';
 
 interface StoryViewerProps {
   stories: Story[];
@@ -45,7 +51,6 @@ interface StoryViewerProps {
   onStoryUpdated?: (story: Story) => void;
   onStoryDeleted: (storyId: string) => void;
   onSendMessage: (receiverId: string, text: string) => void;
-  onOpenWhatsAppInsideNova?: (phone?: string, text?: string) => void;
   onShowToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -60,7 +65,6 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
   onStoryUpdated,
   onStoryDeleted,
   onSendMessage,
-  onOpenWhatsAppInsideNova,
   onShowToast
 }) => {
   const [index, setIndex] = useState(initialIndex);
@@ -95,6 +99,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
   const [isAudioMuted, setIsAudioMuted] = useState(false);
   const [isAudioBlocked, setIsAudioBlocked] = useState(false);
   const [isMusicStopped, setIsMusicStopped] = useState(false);
+  const [musicReloadSeq, setMusicReloadSeq] = useState(0);
   const [isPaused, setIsPaused] = useState(false);
   const [videoDurationSec, setVideoDurationSec] = useState<number | null>(null);
   const [actualAudioDurationSec, setActualAudioDurationSec] = useState<number | null>(null);
@@ -196,9 +201,10 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
     const normalizedSong = normalizedCurrentSong;
 
     if (normalizedSong && normalizedSong.url) {
-      const proxyUrl = resolveProxiedMusicUrl(normalizedSong.url);
-      let usedProxy = false;
-      const audio = new Audio(normalizedSong.url);
+      const proxyUrl = resolveProxiedMusicUrl(normalizedSong.url, normalizedSong.title, normalizedSong.artist);
+      const primaryUrl = normalizedSong.url.startsWith('nova-ref://') ? (proxyUrl || normalizedSong.url) : normalizedSong.url;
+      let usedProxy = primaryUrl === proxyUrl;
+      const audio = new Audio(primaryUrl);
       audio.preload = 'auto';
       const startAt = normalizedSong.startTime;
       const isFullAudio = Boolean(
@@ -315,7 +321,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
         audioRef.current = null;
       }
     };
-  }, [currentStory?.id, songKey, hasMultiSegments]);
+  }, [currentStory?.id, songKey, hasMultiSegments, musicReloadSeq]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -332,6 +338,13 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
       audioRef.current = null;
     }
     onShowToast('Story song stopped', 'info');
+  };
+
+  const handleResumeMusic = () => {
+    setIsMusicStopped(false);
+    isMusicStoppedRef.current = false;
+    setIsAudioBlocked(false);
+    setMusicReloadSeq((n) => n + 1);
   };
 
   // Pause/resume audio & video cleanly when sheets open or user toggles pause
@@ -427,9 +440,10 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
           audioRef.current.src = '';
         } catch {}
       }
-      const proxyUrl = resolveProxiedMusicUrl(active.song.url);
-      let usedProxy = false;
-      const audio = new Audio(active.song.url);
+      const proxyUrl = resolveProxiedMusicUrl(active.song.url, active.song.title, active.song.artist);
+      const primaryUrl = active.song.url.startsWith('nova-ref://') ? (proxyUrl || active.song.url) : active.song.url;
+      let usedProxy = primaryUrl === proxyUrl;
+      const audio = new Audio(primaryUrl);
       audio.preload = 'auto';
       audio.muted = isAudioMuted;
       const seekSec = active.songSeekSec;
@@ -701,356 +715,471 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
     return `${Math.floor(hours / 24)}d ago`;
   };
 
+  const showMobileTapSoundPrompt = isAudioBlocked && !isMusicStopped && Boolean(currentStory.song || hasMultiSegments);
+
   return (
     <div className="fixed inset-0 z-50 bg-black/95 backdrop-blur-md flex items-center justify-center p-0 sm:p-4">
-      <div className="relative w-full max-w-sm h-full sm:h-[94vh] sm:rounded-3xl overflow-hidden shadow-2xl flex flex-col justify-between bg-black">
-        
-        {/* TOP HEADER: Progress Bar + Author Details Pinned Firmly at TOP */}
-        <div className="absolute top-0 left-0 right-0 z-30 p-3 pt-3 bg-gradient-to-b from-black/90 via-black/50 to-transparent">
-          {/* Progress bar (GPU scaleX driven with zero React re-render) */}
-          <div className="w-full h-1 bg-white/30 rounded-full overflow-hidden mb-2.5">
+      <div className="relative w-full h-full md:max-w-4xl md:h-[90vh] md:max-h-[820px] sm:rounded-3xl overflow-hidden shadow-2xl border border-white/10 flex flex-col md:flex-row bg-[#080b12]">
+
+        {/* LEFT / TOP STAGE: Dedicated Header + 100% Unobstructed Photo/Video + Caption */}
+        <div className="flex-1 min-h-0 flex flex-col bg-black relative">
+
+          {/* CLEAN TOP BAR (Never overlaps subject face/video) */}
+          <div className="flex-shrink-0 z-30 px-3.5 pt-3 pb-2.5 bg-[#0b0f19] border-b border-white/[0.08]">
+            <div className="w-full h-1 bg-white/20 rounded-full overflow-hidden mb-2.5">
+              <div
+                ref={progressBarRef}
+                className="h-full w-full bg-white origin-left will-change-transform"
+                style={{ transform: 'scaleX(0)' }}
+              ></div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2.5 text-white">
+              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                <img
+                  src={currentStory.authorAvatar}
+                  alt={currentStory.authorName}
+                  className={`w-9 h-9 rounded-full object-cover ring-2 shadow-md flex-shrink-0 ${
+                    currentStory.isCloseFriends ? 'ring-emerald-400' : 'ring-purple-500'
+                  }`}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-semibold text-sm text-white truncate leading-tight">
+                      {currentStory.authorName}
+                    </span>
+                    {currentStory.isCloseFriends && (
+                      <span className="text-[10px] font-semibold text-emerald-400 whitespace-nowrap flex-shrink-0">
+                        · Close Friends
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 mt-0.5 text-[11px] text-slate-400 min-w-0 tabular-nums">
+                    <span className="truncate">@{currentStory.authorUsername}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono text-slate-200 whitespace-nowrap flex-shrink-0">
+                      {formatMusicTime(Math.min(Math.round(targetDurationMs / 1000), elapsedSec))} / {formatMusicTime(Math.round(targetDurationMs / 1000))}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="whitespace-nowrap flex-shrink-0">{Math.round(targetDurationMs / 1000)}s Story</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsPaused(p => !p)}
+                  className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/20 text-white flex items-center justify-center text-xs transition-colors cursor-pointer"
+                  title={isPaused ? 'Resume Story' : 'Pause Story'}
+                  aria-label={isPaused ? 'Resume Story' : 'Pause Story'}
+                >
+                  <i className={`fa-solid ${isPaused ? 'fa-play' : 'fa-pause'}`}></i>
+                </button>
+                {(currentStory.song || currentStory.isVideo || hasMultiSegments) && (
+                  <button
+                    type="button"
+                    data-song-control="true"
+                    onClick={() => {
+                      const nextMuted = isAudioBlocked ? false : !isAudioMuted;
+                      setIsAudioMuted(nextMuted);
+                      if (!nextMuted && audioRef.current) {
+                        audioRef.current.muted = false;
+                        audioRef.current.play().then(() => setIsAudioBlocked(false)).catch(() => {});
+                      }
+                    }}
+                    className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/20 text-white flex items-center justify-center text-xs transition-colors cursor-pointer"
+                    title={isAudioBlocked ? 'Play Audio' : isAudioMuted ? 'Unmute Audio' : 'Mute Audio'}
+                    aria-label={isAudioBlocked ? 'Play Audio' : isAudioMuted ? 'Unmute Audio' : 'Mute Audio'}
+                  >
+                    <i className={`fa-solid ${isAudioMuted || isAudioBlocked ? 'fa-volume-xmark text-red-400' : 'fa-volume-high text-purple-400'}`}></i>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Back to Feed"
+                  onClick={() => {
+                    if (audioRef.current) audioRef.current.pause();
+                    onClose();
+                  }}
+                  className="w-8 h-8 rounded-full bg-white/[0.08] hover:bg-white/20 text-white flex items-center justify-center text-sm transition-colors cursor-pointer"
+                  title="Back to Feed"
+                >
+                  <i className="fa-solid fa-xmark"></i>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* CENTER MEDIA STAGE: Zero overlay buttons blocking the photo or video */}
+          <div className="flex-1 min-h-0 w-full flex items-center justify-center bg-black relative z-10 overflow-hidden">
+            <EditedMediaStage
+              mediaEdit={currentStory.mediaEdit}
+              filter={currentStory.filter}
+              className="w-full h-full"
+              stageClassName="w-full h-full"
+            >
+              {currentStory.isVideo || /\.(mp4|webm|mov|m4v|mkv|avi|3gp)(\?|$)/i.test(currentStory.mediaUrl || '') ? (
+                <SmartVideo
+                  videoRefExternal={videoRef}
+                  priorityPlayer
+                  src={currentStory.mediaUrl}
+                  videoTrim={currentStory.mediaEdit?.videoTrim}
+                  autoPlay
+                  playsInline
+                  loop
+                  preload="auto"
+                  muted={isAudioMuted || !!currentStory.song?.url || hasMultiSegments}
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    const finiteDur = dur && isFinite(dur) && dur > 0 ? dur : undefined;
+                    const safeTrim = sanitizeVideoTrimRange(currentStory.mediaEdit?.videoTrim, finiteDur);
+                    if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
+                      setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
+                    } else if (finiteDur) {
+                      setVideoDurationSec(finiteDur);
+                    }
+                  }}
+                  onDurationChange={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (dur && isFinite(dur) && dur > 0) {
+                      const safeTrim = sanitizeVideoTrimRange(currentStory.mediaEdit?.videoTrim, dur);
+                      if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
+                        setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
+                      } else {
+                        setVideoDurationSec(dur);
+                      }
+                    }
+                  }}
+                  className={`max-w-full max-h-full select-none ${
+                    currentStory.mediaEdit?.transform?.cropAspect &&
+                    currentStory.mediaEdit.transform.cropAspect !== 'original'
+                      ? 'w-full h-full object-cover'
+                      : 'w-auto h-auto object-contain'
+                  }`}
+                  filter={currentStory.filter || 'none'}
+                />
+              ) : (
+                <img
+                  src={currentStory.mediaUrl}
+                  alt="Story"
+                  style={{ filter: currentStory.filter || 'none' }}
+                  onError={(e) => {
+                    const target = e.currentTarget;
+                    if (!target.dataset.fallbackApplied) {
+                      target.dataset.fallbackApplied = '1';
+                      target.style.opacity = '0.2';
+                    }
+                  }}
+                  className={`max-w-full max-h-full select-none ${
+                    currentStory.mediaEdit?.transform?.cropAspect &&
+                    currentStory.mediaEdit.transform.cropAspect !== 'original'
+                      ? 'w-full h-full object-cover'
+                      : 'w-auto h-auto object-contain'
+                  }`}
+                />
+              )}
+            </EditedMediaStage>
+
+            {/* Interactive Story Stickers Overlay (Poll, Q&A, Quiz, Slider, Countdown, Tags, Link) */}
+            <StoryStickerOverlay
+              stickers={getStoryStickers(currentStory)}
+              currentUser={currentUser}
+              isOwner={isOwnStory}
+              interactive
+              onPauseToggle={(paused) => setIsPaused(paused)}
+              onShowToast={onShowToast}
+              onOpenLink={(url) => {
+                if (/^https?:\/\//i.test(url)) {
+                  onShowToast(`Link: ${url}`, 'info');
+                }
+              }}
+            />
+
+            {showMobileTapSoundPrompt && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAudioMuted(false);
+                  if (audioRef.current) {
+                    audioRef.current.muted = false;
+                    audioRef.current.play().then(() => setIsAudioBlocked(false)).catch(() => {});
+                  }
+                }}
+                className="absolute bottom-3 right-3 z-30 text-[11px] font-semibold px-3 py-1.5 rounded-xl bg-amber-500 text-white shadow-lg cursor-pointer"
+              >
+                <i className="fa-solid fa-volume-high mr-1.5"></i>
+                Tap for Sound
+              </button>
+            )}
+
+            {/* Floating Emoji Burst on Reaction */}
+            {reactionBurst && (
+              <div
+                data-testid="story-reaction-burst"
+                className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center"
+              >
+                <span className="text-7xl drop-shadow-2xl nova-heart-burst select-none">
+                  {reactionBurst}
+                </span>
+              </div>
+            )}
+
+            {/* Left / Right touch navigation overlays */}
             <div
-              ref={progressBarRef}
-              className="h-full w-full bg-white origin-left will-change-transform"
-              style={{ transform: 'scaleX(0)' }}
+              className="absolute left-0 top-4 bottom-4 w-1/4 z-15 cursor-pointer"
+              onClick={() => {
+                if (index > 0) setIndex((i) => i - 1);
+              }}
+            ></div>
+            <div
+              className="absolute right-0 top-4 bottom-4 w-1/4 z-15 cursor-pointer"
+              onClick={() => {
+                if (index < stories.length - 1) setIndex((i) => i + 1);
+                else onClose();
+              }}
             ></div>
           </div>
 
-          {/* Author Info & Primary Viewer Controls */}
-          <div className="flex items-center justify-between gap-2 text-white">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <img
-                src={currentStory.authorAvatar}
-                alt={currentStory.authorName}
-                className="w-8 h-8 sm:w-9 sm:h-9 rounded-full object-cover ring-2 ring-purple-500 shadow-md flex-shrink-0"
-              />
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="font-bold text-xs sm:text-sm text-white drop-shadow truncate leading-tight">
-                    {currentStory.authorName}
-                  </span>
-                  <span className="px-1.5 py-0.5 rounded-full bg-purple-600/85 text-[9px] font-semibold text-white whitespace-nowrap flex-shrink-0">
-                    {Math.round(targetDurationMs / 1000)}s Story
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
-                  <span className="text-[11px] text-gray-300 font-medium truncate">
-                    @{currentStory.authorUsername}
-                  </span>
-                  <span className="text-[10px] font-mono text-white/90 bg-black/50 px-1.5 py-0.5 rounded whitespace-nowrap flex-shrink-0">
-                    {formatMusicTime(Math.min(Math.round(targetDurationMs / 1000), elapsedSec))} / {formatMusicTime(Math.round(targetDurationMs / 1000))}
-                  </span>
-                </div>
+          {/* STORY CAPTION BAR (Cleanly below the photo/video, never overlapping media) */}
+          {currentStory.caption && (
+            <div className="flex-shrink-0 z-20 px-4 py-2 bg-[#0b0f19] border-t border-white/[0.07]">
+              <p className={`text-sm font-medium text-white text-center md:text-left ${getCaptionEffectClass(currentStory.captionEffect)}`}>
+                {currentStory.caption}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* SEPARATE STORY CONTROLS & INSIGHTS DASHBOARD (Right sidebar on desktop, bottom dock on mobile) */}
+        <aside
+          data-testid="story-controls-dashboard"
+          aria-label="Story controls dashboard"
+          className="flex-shrink-0 w-full md:w-[320px] bg-[#0d111d] border-t md:border-t-0 md:border-l border-white/10 px-3 py-2.5 md:p-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:pb-4 flex flex-col md:justify-between gap-2.5 md:gap-4 z-30"
+        >
+          <div className="space-y-2.5 md:space-y-3.5">
+            {/* Desktop Dashboard Header */}
+            <div className="hidden md:flex items-center justify-between pb-2.5 border-b border-white/[0.08]">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Story Dashboard</h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {currentStory.audience === 'public' ? 'Public story' : 'Followers only'} · {stories.length > 1 ? `${index + 1} of ${stories.length}` : 'Active story'}
+                </p>
               </div>
+              <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+                {formatMusicTime(elapsedSec)} / {formatMusicTime(Math.round(targetDurationMs / 1000))}
+              </span>
             </div>
 
-            <div className="flex items-center gap-1 flex-shrink-0">
-              <button
-                type="button"
-                onClick={() => setIsPaused(p => !p)}
-                className="w-7 h-7 rounded-full bg-black/55 hover:bg-white/20 text-white flex items-center justify-center text-[11px] transition-colors cursor-pointer"
-                title={isPaused ? 'Resume Story' : 'Pause Story'}
-                aria-label={isPaused ? 'Resume Story' : 'Pause Story'}
+            {/* Dedicated Music Player Strip */}
+            {(currentStory.song || hasMultiSegments) && (
+              <div
+                data-testid="story-song-badge"
+                className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 flex items-center justify-between gap-2.5"
               >
-                <i className={`fa-solid ${isPaused ? 'fa-play' : 'fa-pause'}`}></i>
-              </button>
-              {(currentStory.song || currentStory.isVideo) && (
-                <button
-                  type="button"
-                  data-song-control="true"
-                  onClick={() => {
-                    const nextMuted = isAudioBlocked ? false : !isAudioMuted;
-                    setIsAudioMuted(nextMuted);
-                    if (!nextMuted && audioRef.current) {
-                      audioRef.current.muted = false;
-                      audioRef.current.play().then(() => setIsAudioBlocked(false)).catch(() => {});
-                    }
-                  }}
-                  className="w-7 h-7 rounded-full bg-black/55 hover:bg-white/20 text-white flex items-center justify-center text-[11px] transition-colors cursor-pointer"
-                  title={isAudioBlocked ? 'Play Audio' : isAudioMuted ? 'Unmute Audio' : 'Mute Audio'}
-                  aria-label={isAudioBlocked ? 'Play Audio' : isAudioMuted ? 'Unmute Audio' : 'Mute Audio'}
-                >
-                  <i className={`fa-solid ${isAudioMuted || isAudioBlocked ? 'fa-volume-xmark text-red-400' : 'fa-volume-high text-purple-400'}`}></i>
-                </button>
-              )}
-              <button
-                type="button"
-                aria-label="Back to Feed"
-                onClick={() => {
-                  if (audioRef.current) audioRef.current.pause();
-                  onClose();
-                }}
-                className="w-7 h-7 rounded-full bg-black/55 hover:bg-white/20 text-white flex items-center justify-center text-sm transition-colors cursor-pointer"
-                title="Back to Feed"
-              >
-                <i className="fa-solid fa-xmark"></i>
-              </button>
-            </div>
-          </div>
+                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                  <div className="w-8 h-8 rounded-lg bg-purple-600/25 border border-purple-400/30 flex items-center justify-center flex-shrink-0 text-pink-400">
+                    <i className={`fa-solid fa-compact-disc ${isMusicStopped || isAudioBlocked ? '' : 'animate-spin'} text-sm`}></i>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-white truncate">
+                      {isMusicStopped
+                        ? 'Music Stopped'
+                        : hasMultiSegments
+                        ? (activeSegmentTitle || formatMultiSongSummary(storySegments, currentStory.song))
+                        : `${currentStory.song!.title}${currentStory.song!.artist ? ` — ${currentStory.song!.artist}` : ''}`}
+                    </p>
+                    <p className="text-[11px] text-slate-400 truncate tabular-nums">
+                      {isMusicStopped
+                        ? (currentStory.song?.title || 'Tap Play to resume audio')
+                        : hasMultiSegments
+                        ? `${storySegments.length} tracks · ${formatMusicTime(songElapsedSec)}`
+                        : `${formatAttachedSongLabel({
+                            ...normalizedCurrentSong,
+                            duration: effectiveSongDurationSec,
+                            totalDuration: effectiveSongTotalSec
+                          })}${songElapsedSec > 0 ? ` · ${formatMusicTime(songElapsedSec)}` : ''}`}
+                    </p>
+                  </div>
+                </div>
 
-          {/* Secondary Utility Actions Row (keeps author header spacious on mobile & desktop) */}
-          <div className="mt-1.5 flex items-center justify-end gap-1.5 flex-wrap">
-            {currentStory.song && !isMusicStopped && (
-              <button
-                type="button"
-                data-song-control="true"
-                onClick={handleStopMusic}
-                className="px-2 h-6 rounded-full bg-rose-600/85 hover:bg-rose-600 text-white flex items-center justify-center gap-1 text-[10px] font-semibold transition-colors cursor-pointer"
-                title="Stop Music"
-                aria-label="Stop Music"
-              >
-                <i className="fa-solid fa-stop text-[9px]"></i>
-                <span>Stop</span>
-              </button>
+                {!isMusicStopped ? (
+                  <button
+                    type="button"
+                    data-song-control="true"
+                    onClick={handleStopMusic}
+                    className="h-7 px-2.5 rounded-lg bg-rose-600/90 hover:bg-rose-600 text-white flex items-center gap-1 text-[11px] font-semibold transition-colors flex-shrink-0 cursor-pointer"
+                    title="Stop Music"
+                    aria-label="Stop Music"
+                  >
+                    <i className="fa-solid fa-stop text-[9px]"></i>
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-song-control="true"
+                    onClick={handleResumeMusic}
+                    className="h-7 px-2.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-600 text-white flex items-center gap-1 text-[11px] font-semibold transition-colors flex-shrink-0 cursor-pointer"
+                    title="Resume Music"
+                    aria-label="Resume Music"
+                  >
+                    <i className="fa-solid fa-play text-[9px]"></i>
+                    <span>Play</span>
+                  </button>
+                )}
+              </div>
             )}
-            {canManage && (
-              <>
+
+            {/* Unified Story Actions Grid (Edit, Share, Download, Highlight, Delete) */}
+            <div
+              className={`grid gap-1.5 ${
+                canManage && isOwnStory
+                  ? 'grid-cols-5 md:grid-cols-3'
+                  : canManage
+                  ? 'grid-cols-4 md:grid-cols-2'
+                  : 'grid-cols-2'
+              }`}
+            >
+              {canManage && (
                 <button
                   type="button"
                   onClick={() => setShowEditStory(true)}
-                  className="w-6 h-6 rounded-full bg-black/55 hover:bg-purple-600 text-white flex items-center justify-center text-[10px] transition-colors cursor-pointer"
+                  className="py-2 px-2 rounded-xl bg-white/[0.05] hover:bg-purple-600/30 border border-white/10 text-slate-100 flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 text-[10px] md:text-xs font-medium transition-colors cursor-pointer"
                   title="Edit Story"
                   aria-label="Edit Story"
                 >
-                  <i className="fa-solid fa-pen"></i>
+                  <i className="fa-solid fa-pen text-xs text-purple-300"></i>
+                  <span>Edit</span>
                 </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleOpenShare}
+                className="py-2 px-2 rounded-xl bg-white/[0.05] hover:bg-white/15 border border-white/10 text-slate-100 flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 text-[10px] md:text-xs font-medium transition-colors cursor-pointer"
+                title="Share Story"
+                aria-label="Share Story"
+              >
+                <i className="fa-solid fa-share-nodes text-xs text-sky-300"></i>
+                <span>Share</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={requestingDownload}
+                onClick={handleDownload}
+                className={`py-2 px-2 rounded-xl bg-white/[0.05] hover:bg-white/15 border border-white/10 flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 text-[10px] md:text-xs font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                  downloadState === 'approved'
+                    ? 'text-emerald-300'
+                    : downloadState === 'pending'
+                    ? 'text-amber-300'
+                    : 'text-slate-100'
+                }`}
+                title={
+                  downloadState === 'owner' || downloadState === 'approved'
+                    ? 'Save media'
+                    : downloadState === 'pending'
+                    ? 'Pending uploader approval'
+                    : 'Request permission to download'
+                }
+                aria-label="Download Story"
+              >
+                <i
+                  className={`fa-solid text-xs ${
+                    requestingDownload
+                      ? 'fa-spinner fa-spin'
+                      : downloadState === 'pending'
+                      ? 'fa-clock text-amber-300'
+                      : 'fa-download text-emerald-300'
+                  }`}
+                ></i>
+                <span>
+                  {downloadState === 'pending'
+                    ? 'Pending'
+                    : downloadState === 'approved'
+                    ? 'Saved'
+                    : 'Save'}
+                </span>
+              </button>
+
+              {isOwnStory && (
+                <button
+                  type="button"
+                  data-testid="story-add-highlight-btn"
+                  onClick={() => {
+                    const title = (currentStory.caption || '').trim().slice(0, 14) || 'Highlight';
+                    saveHighlightForUser(currentUser.uid, {
+                      title,
+                      coverUrl: !currentStory.isVideo ? currentStory.mediaUrl : undefined,
+                      coverEmoji: HIGHLIGHT_PRESETS[0].emoji,
+                      coverGradient: HIGHLIGHT_PRESETS[0].gradient,
+                      storyIds: [currentStory.id]
+                    });
+                    onShowToast(`Saved "${title}" to Profile Highlights!`, 'success');
+                  }}
+                  className="py-2 px-2 rounded-xl bg-white/[0.05] hover:bg-emerald-600/25 border border-white/10 text-slate-100 flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 text-[10px] md:text-xs font-medium transition-colors cursor-pointer"
+                  title="Save to Profile Highlights"
+                >
+                  <i className="fa-solid fa-circle-plus text-xs text-emerald-300"></i>
+                  <span>Highlight</span>
+                </button>
+              )}
+
+              {canManage && (
                 <button
                   type="button"
                   onClick={() => setShowDeleteConfirm(true)}
-                  className="w-6 h-6 rounded-full bg-black/55 hover:bg-red-600 text-white flex items-center justify-center text-[10px] transition-colors cursor-pointer"
+                  className="py-2 px-2 rounded-xl bg-red-500/10 hover:bg-red-600/35 border border-red-500/25 text-red-300 hover:text-white flex flex-col md:flex-row items-center justify-center gap-1 md:gap-2 text-[10px] md:text-xs font-medium transition-colors cursor-pointer"
                   title="Delete Story"
                   aria-label="Delete Story"
                 >
-                  <i className="fa-solid fa-trash"></i>
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={handleOpenShare}
-              className="w-6 h-6 rounded-full bg-black/55 hover:bg-white/20 text-white flex items-center justify-center text-[10px] transition-colors cursor-pointer"
-              title="Share Story"
-              aria-label="Share Story"
-            >
-              <i className="fa-solid fa-share-nodes"></i>
-            </button>
-            <button
-              type="button"
-              disabled={requestingDownload}
-              onClick={handleDownload}
-              className={`w-6 h-6 rounded-full bg-black/55 hover:bg-white/20 flex items-center justify-center text-[10px] transition-colors cursor-pointer disabled:opacity-60 ${
-                downloadState === 'approved'
-                  ? 'text-emerald-400'
-                  : downloadState === 'pending'
-                  ? 'text-amber-400'
-                  : 'text-white'
-              }`}
-              title={
-                downloadState === 'owner' || downloadState === 'approved'
-                  ? 'Save media'
-                  : downloadState === 'pending'
-                  ? 'Pending uploader approval'
-                  : 'Request permission to download'
-              }
-              aria-label="Download Story"
-            >
-              <i
-                className={`fa-solid ${
-                  requestingDownload
-                    ? 'fa-spinner fa-spin'
-                    : downloadState === 'pending'
-                    ? 'fa-clock'
-                    : 'fa-download'
-                }`}
-              ></i>
-            </button>
-          </div>
-
-          {(currentStory.song || hasMultiSegments) && (
-            <div className="mt-2 flex items-center gap-2 flex-wrap">
-              <span
-                data-testid="story-song-badge"
-                className="text-[10px] text-purple-100 bg-purple-950/80 backdrop-blur-md px-2.5 py-1 rounded-full border border-purple-500/40 inline-flex items-center gap-1.5 shadow-sm max-w-full tabular-nums"
-              >
-                <i className={`fa-solid fa-compact-disc ${isMusicStopped || isAudioBlocked ? '' : 'animate-spin'} text-[11px] text-pink-400 flex-shrink-0`}></i>
-                <span className="truncate font-semibold">
-                  {isMusicStopped
-                    ? 'Music Stopped'
-                    : hasMultiSegments
-                    ? (activeSegmentTitle
-                        ? `Now: ${activeSegmentTitle} • ${formatMusicTime(songElapsedSec)}`
-                        : formatMultiSongSummary(storySegments, currentStory.song))
-                    : `${currentStory.song!.title}${currentStory.song!.artist ? ` — ${currentStory.song!.artist}` : ''} • ${formatAttachedSongLabel({
-                        ...normalizedCurrentSong,
-                        duration: effectiveSongDurationSec,
-                        totalDuration: effectiveSongTotalSec
-                      })}${songElapsedSec > 0 ? ` • ${formatMusicTime(songElapsedSec)}` : ''}`}
-                </span>
-              </span>
-              {isAudioBlocked && !isMusicStopped && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsAudioMuted(false);
-                    if (audioRef.current) {
-                      audioRef.current.muted = false;
-                      audioRef.current.play().then(() => setIsAudioBlocked(false)).catch(() => {});
-                    }
-                  }}
-                  className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-amber-500 text-white shadow-sm cursor-pointer animate-pulse"
-                >
-                  Tap for Sound
+                  <i className="fa-solid fa-trash text-xs"></i>
+                  <span>Delete</span>
                 </button>
               )}
             </div>
-          )}
-        </div>
+          </div>
 
-        {/* CENTER MEDIA CONTAINER: Supports Crop, Tilt, Stickers, Floating Captions while preserving contain by default */}
-        <div className="flex-1 w-full h-full flex items-center justify-center bg-black relative z-10 overflow-hidden">
-          <EditedMediaStage
-            mediaEdit={currentStory.mediaEdit}
-            filter={currentStory.filter}
-            className="w-full h-full"
-            stageClassName="w-full h-full"
-          >
-            {currentStory.isVideo ? (
-              <SmartVideo
-                videoRefExternal={videoRef}
-                priorityPlayer
-                src={currentStory.mediaUrl}
-                videoTrim={currentStory.mediaEdit?.videoTrim}
-                autoPlay
-                playsInline
-                loop
-                preload="auto"
-                muted={isAudioMuted || !!currentStory.song?.url || hasMultiSegments}
-                onLoadedMetadata={(e) => {
-                  const dur = e.currentTarget.duration;
-                  const finiteDur = dur && isFinite(dur) && dur > 0 ? dur : undefined;
-                  const safeTrim = sanitizeVideoTrimRange(currentStory.mediaEdit?.videoTrim, finiteDur);
-                  if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
-                    setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
-                  } else if (finiteDur) {
-                    setVideoDurationSec(finiteDur);
-                  }
-                }}
-                onDurationChange={(e) => {
-                  const dur = e.currentTarget.duration;
-                  if (dur && isFinite(dur) && dur > 0) {
-                    const safeTrim = sanitizeVideoTrimRange(currentStory.mediaEdit?.videoTrim, dur);
-                    if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
-                      setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
-                    } else {
-                      setVideoDurationSec(dur);
-                    }
-                  }
-                }}
-                className={`max-w-full max-h-full select-none ${
-                  currentStory.mediaEdit?.transform?.cropAspect &&
-                  currentStory.mediaEdit.transform.cropAspect !== 'original'
-                    ? 'w-full h-full object-cover'
-                    : 'w-auto h-auto object-contain'
-                }`}
-                filter={currentStory.filter || 'none'}
-              />
-            ) : (
-              <img
-                src={currentStory.mediaUrl}
-                alt="Story"
-                style={{ filter: currentStory.filter || 'none' }}
-                className={`max-w-full max-h-full select-none ${
-                  currentStory.mediaEdit?.transform?.cropAspect &&
-                  currentStory.mediaEdit.transform.cropAspect !== 'original'
-                    ? 'w-full h-full object-cover'
-                    : 'w-auto h-auto object-contain'
-                }`}
-              />
-            )}
-          </EditedMediaStage>
-
-          {/* Floating Emoji Burst on Reaction */}
-          {reactionBurst && (
-            <div
-              data-testid="story-reaction-burst"
-              className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center"
-            >
-              <span className="text-7xl drop-shadow-2xl nova-heart-burst select-none">
-                {reactionBurst}
-              </span>
-            </div>
-          )}
-
-          {/* Left / Right touch navigation overlays */}
-          <div
-            className="absolute left-0 top-16 bottom-20 w-1/3 z-20 cursor-pointer"
-            onClick={() => {
-              if (index > 0) setIndex((i) => i - 1);
-            }}
-          ></div>
-          <div
-            className="absolute right-0 top-16 bottom-20 w-1/3 z-20 cursor-pointer"
-            onClick={() => {
-              if (index < stories.length - 1) setIndex((i) => i + 1);
-              else onClose();
-            }}
-          ></div>
-        </div>
-
-        {/* BOTTOM SECTION: Caption & Reply / Viewers Tracker */}
-        <div className="relative z-30 p-3 pt-6 bg-gradient-to-t from-black/90 via-black/60 to-transparent">
-          {currentStory.caption && (
-            <p className={`text-sm font-medium text-white drop-shadow mb-2 px-1 ${getCaptionEffectClass(currentStory.captionEffect)}`}>
-              {currentStory.caption}
-            </p>
-          )}
-
-          {/* Floating Indicator when user has already reacted (or summary for story owner) */}
-          {!isOwnStory && viewerReaction && (
-            <div
-              data-testid="story-reacted-indicator"
-              className="mb-2.5 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-purple-600/85 backdrop-blur-md border border-purple-300/40 text-white text-xs font-bold shadow-lg animate-in fade-in zoom-in-95"
-            >
-              <span className="text-sm leading-none">{viewerReaction.emoji}</span>
-              <span>You reacted</span>
-            </div>
-          )}
-
-          {isOwnStory ? (
-            <div className="flex items-center justify-between pt-1">
+          {/* Insights Summary (Owner) OR Reactions + Direct Reply (Viewer) */}
+          <div className="pt-2 md:pt-3 border-t border-white/[0.08]">
+            {isOwnStory ? (
               <button
                 type="button"
                 data-testid="story-viewers-btn"
                 onClick={() => setShowViewersModal(true)}
-                className="flex items-center gap-2 px-3.5 py-2 rounded-full bg-white/20 hover:bg-white/30 backdrop-blur-md text-white text-xs font-semibold shadow-md transition-all border border-white/20 active:scale-95 cursor-pointer"
+                className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-white text-xs font-semibold transition-colors cursor-pointer"
               >
-                <i className="fa-solid fa-chart-line text-purple-300"></i>
-                <span>{storyViewTotal} views</span>
-                {reactions.length > 0 && (
-                  <>
-                    <span className="text-white/40">•</span>
-                    <span className="text-amber-300">{reactions.length} reactions</span>
-                  </>
-                )}
-                {canSeeDownloads && (
-                  <>
-                    <span className="text-white/40">•</span>
-                    <span className="text-emerald-300">{downloads.length} downloads</span>
-                  </>
-                )}
-                <i className="fa-solid fa-chevron-up text-[10px] text-gray-300 ml-1"></i>
+                <div className="flex items-center gap-2 min-w-0 tabular-nums">
+                  <i className="fa-solid fa-chart-line text-purple-300"></i>
+                  <span className="truncate">
+                    {storyViewTotal} views
+                    {reactions.length > 0 ? ` · ${reactions.length} reactions` : ''}
+                    {canSeeDownloads ? ` · ${downloads.length} downloads` : ''}
+                  </span>
+                </div>
+                <span className="text-[11px] text-purple-300 flex items-center gap-1 flex-shrink-0">
+                  <span>Insights</span>
+                  <i className="fa-solid fa-chevron-up text-[10px]"></i>
+                </span>
               </button>
-              <span className="text-[11px] text-gray-300/80 font-medium">Activity &amp; Insights</span>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <div className="flex items-center justify-end gap-2 flex-wrap">
-                {/* Quick Emoji Reactions Bar + Extended Emoji Picker */}
-                <div className="relative flex flex-col items-end gap-1.5">
+            ) : (
+              <div className="space-y-2">
+                {viewerReaction && (
+                  <div
+                    data-testid="story-reacted-indicator"
+                    className="inline-flex items-center gap-1.5 text-xs text-purple-300 font-medium"
+                  >
+                    <span className="text-sm leading-none">{viewerReaction.emoji}</span>
+                    <span>You reacted</span>
+                  </div>
+                )}
+
+                <div className="relative flex flex-col gap-1.5">
                   {showMoreReactions && (
                     <div
                       data-testid="story-extended-reactions-tray"
-                      className="flex items-center gap-1 bg-black/80 backdrop-blur-md border border-white/20 rounded-full px-2 py-1 shadow-xl"
+                      className="flex items-center justify-between gap-1 bg-[#14192a] border border-white/15 rounded-xl px-2 py-1.5 shadow-xl"
                     >
                       {EXTENDED_STORY_REACTIONS.map((emoji) => {
                         const isSelected = viewerReaction?.emoji === emoji;
@@ -1062,7 +1191,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                             onClick={() => handleQuickReact(emoji)}
                             aria-label={`React with ${emoji}`}
                             title={`Send ${emoji} reaction`}
-                            className={`w-7 h-7 rounded-full flex items-center justify-center text-sm transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
                               isSelected
                                 ? 'bg-purple-600/80 ring-2 ring-purple-300 scale-110'
                                 : 'hover:bg-white/15'
@@ -1076,7 +1205,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                   )}
                   <div
                     data-testid="story-quick-reactions-bar"
-                    className="flex items-center gap-1 bg-black/55 backdrop-blur-md border border-white/15 rounded-full px-2 py-1"
+                    className="flex items-center justify-between gap-1 bg-white/[0.04] border border-white/10 rounded-xl px-2 py-1"
                   >
                     {QUICK_STORY_REACTIONS.map((emoji) => {
                       const isSelected = viewerReaction?.emoji === emoji;
@@ -1088,7 +1217,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                           onClick={() => handleQuickReact(emoji)}
                           aria-label={`React with ${emoji}`}
                           title={`Send ${emoji} reaction`}
-                          className={`w-7 h-7 rounded-full flex items-center justify-center text-sm transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center text-sm transition-transform hover:scale-125 active:scale-95 cursor-pointer ${
                             isSelected
                               ? 'bg-purple-600/80 ring-2 ring-purple-300 scale-110'
                               : 'hover:bg-white/15'
@@ -1104,7 +1233,7 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                       onClick={() => setShowMoreReactions((prev) => !prev)}
                       aria-label={showMoreReactions ? 'Hide more emoji reactions' : 'More emoji reactions'}
                       title="More emoji reactions"
-                      className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold transition-colors cursor-pointer ${
+                      className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold transition-colors cursor-pointer ${
                         showMoreReactions
                           ? 'bg-purple-600 text-white'
                           : 'text-white/80 hover:bg-white/15 hover:text-white'
@@ -1114,25 +1243,27 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
                     </button>
                   </div>
                 </div>
+
+                <form onSubmit={handleSendReply} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={replyText}
+                    onChange={(e) => setReplyText(e.target.value)}
+                    placeholder="Send reply..."
+                    className="flex-1 px-3.5 py-2 text-xs rounded-xl bg-white/[0.08] text-white placeholder-slate-400 border border-white/15 focus:outline-none focus:ring-1 focus:ring-purple-400"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Send reply"
+                    className="w-9 h-9 rounded-xl bg-purple-600 hover:bg-purple-700 text-white flex items-center justify-center text-xs shadow-lg transition-transform active:scale-95 cursor-pointer"
+                  >
+                    <i className="fa-solid fa-paper-plane"></i>
+                  </button>
+                </form>
               </div>
-              <form onSubmit={handleSendReply} className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={replyText}
-                  onChange={(e) => setReplyText(e.target.value)}
-                  placeholder="Send reply..."
-                  className="flex-1 px-4 py-2.5 text-xs rounded-full bg-white/20 backdrop-blur-md text-white placeholder-white/70 border border-white/25 focus:outline-none focus:ring-1 focus:ring-purple-400"
-                />
-                <button
-                  type="submit"
-                  className="w-9 h-9 rounded-full bg-purple-600 hover:bg-purple-700 text-white flex items-center justify-center text-xs shadow-lg transition-transform active:scale-95"
-                >
-                  <i className="fa-solid fa-paper-plane"></i>
-                </button>
-              </form>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        </aside>
 
         {/* IN-APP STORY DELETION MODAL */}
         {showDeleteConfirm && (
@@ -1494,7 +1625,6 @@ export const StoryViewer: React.FC<StoryViewerProps> = ({
           onClose={() => setShareContent(null)}
           currentUser={currentUser}
           content={shareContent}
-          onOpenWhatsAppInsideNova={onOpenWhatsAppInsideNova}
           onShowToast={onShowToast}
         />
 

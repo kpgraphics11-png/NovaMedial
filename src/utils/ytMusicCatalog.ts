@@ -143,11 +143,107 @@ export function isLikelyHollywoodTrack(track: {
   return true;
 }
 
+const COMPILATION_MIX_RE =
+  /\b(top\s*\d+\s*(pop\s+|english\s+|hindi\s+|bollywood\s+|hollywood\s+)?songs?|playlist\s*\d{0,4}|billboard\s*top\s*\d+|non[- ]?stop|jukebox|megamix|best\s+(pop|english|hindi|bollywood|hollywood)\s+hits|songs\s+of\s+the\s+decade|viral\s+tiktok\s+hits|mashup\s+mix|back\s+to\s+back|\d+\s+hour(s)?\s+(mix|songs|music)|hits\s+20\d{2})\b/i;
+
 export function stripProviderMentions(text: string): string {
   return String(text || '')
-    .replace(/\b(youtube music|yt music|youtube|jiosaavn|saavn|soundcloud|audius|dailymotion|itunes)\b/gi, '')
+    .replace(/\b(youtube music|yt music|youtube|spotify|apple music|jiosaavn|saavn|wynk|gaana|hungama|soundcloud|audius|dailymotion|itunes|nova stream)\b/gi, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+/**
+ * Clean noisy video-upload title spam (`Full Song:`, `| Official Video | New Song 2026 | ...`, `#shorts`)
+ * into a crisp streaming song title while keeping genuine subtitle/film context.
+ */
+export function sanitizeDisplaySongTitle(rawTitle: string): string {
+  let clean = stripProviderMentions(String(rawTitle || ''))
+    .replace(/#[\w\d_]+/g, ' ')
+    .replace(/^(full\s*(video\s*)?song|official\s*(music\s*)?video|lyrical\s*video|new\s*(hindi\s*|punjabi\s*|haryanvi\s*|english\s*)?song\s*\d{0,4})\s*[:\-|]+\s*/i, '')
+    .replace(/\[[^\]]*(official|lyrical|video|audio|4k|8k|hd|full\s*song|new\s*song)[^\]]*\]/gi, ' ')
+    .replace(/\((official\s*(music\s*)?video|lyrical\s*video|full\s*video(\s*song)?|video\s*song|audio\s*song|hd\s*video|4k\s*video)\)/gi, ' ');
+
+  if (clean.includes('|')) {
+    const segments = clean
+      .split('|')
+      .map((s) => s.trim())
+      .filter((s) => {
+        if (!s) return false;
+        if (/^(new\s*(hindi|punjabi|haryanvi|english)?\s*song(\s*\d{4})?|song\s*new|official\s*(music\s*)?video|lyrical(\s*video)?|hindi\s*love\s*song|romantic\s*song|full\s*(video\s*)?song|4k\s*video|8k\s*full\s*video\s*song|audio)$/i.test(s)) {
+          return false;
+        }
+        return true;
+      });
+    if (segments.length > 0) {
+      const meaningful = segments.filter(
+        (s) => !/^(lyrics|lyrical|t-?series|sony music|tips official|zee music|love song\s*\d{0,4})$/i.test(s)
+      );
+      const pool = meaningful.length > 0 ? meaningful : segments;
+      clean = pool.slice(0, 2).join(' · ');
+      // If first segment was just the artist name and second is the real title, keep second first
+      if (pool.length >= 2 && pool[0].split(/\s+/).length <= 3 && pool[1].length >= 4 && !/^(official|lyrics|new song)/i.test(pool[1])) {
+        const p0Lower = pool[0].toLowerCase();
+        const looksLikeArtistOnly = /^(arijit|shreya|pritam|diljit|kk|atif|sonu|neha|jubin|vishal|masoom|shubh|badshah|honey|the weeknd|taylor swift)/i.test(p0Lower);
+        if (looksLikeArtistOnly) {
+          clean = pool.slice(1, 3).join(' · ');
+        }
+      }
+    }
+  }
+
+  clean = clean
+    .replace(/\s*\|\s*/g, ' · ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s\-·:|]+|[\s\-·:|]+$/g, '')
+    .trim();
+
+  return clean || String(rawTitle || '').trim();
+}
+
+/**
+ * Ensures only genuine single music tracks (<= 15 min, non-compilation/playlist mixes) appear in feeds.
+ */
+export function isSingleMusicTrack(track: {
+  title?: string;
+  artist?: string;
+  duration?: number;
+  totalDuration?: number;
+}): boolean {
+  const title = String(track?.title || '').trim();
+  const artist = String(track?.artist || '').trim();
+  if (!title) return false;
+  if (isClutterMusicTitle(title, artist)) return false;
+  if (COMPILATION_MIX_RE.test(title) || COMPILATION_MIX_RE.test(`${title} ${artist}`)) {
+    return false;
+  }
+  const dur = Number(track?.duration || track?.totalDuration || 0);
+  if (Number.isFinite(dur) && dur > 0 && (dur < 15 || dur > 900)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Rich vinyl + acoustic-wave fallback artwork per artist (replaces flat 2-letter monogram circles).
+ */
+export function buildArtistAvatarFallbackUri(artistName: string): string {
+  const clean = String(artistName || 'Artist').trim() || 'Artist';
+  let hash = 0;
+  for (let i = 0; i < clean.length; i++) {
+    hash = (hash * 31 + clean.charCodeAt(i)) >>> 0;
+  }
+  const palettes: Array<[string, string, string]> = [
+    ['#10b981', '#0f766e', '#042f2e'],
+    ['#8b5cf6', '#6d28d9', '#1e1b4b'],
+    ['#f43f5e', '#be123c', '#2e1018'],
+    ['#06b6d4', '#0369a1', '#082f49'],
+    ['#f59e0b', '#b45309', '#291504'],
+    ['#ec4899', '#9d174d', '#2b091c']
+  ];
+  const [c1, c2, bg] = palettes[hash % palettes.length];
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><defs><linearGradient id="ag" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs><rect width="160" height="160" rx="80" fill="${bg}"/><circle cx="80" cy="80" r="68" fill="none" stroke="url(#ag)" stroke-width="4" opacity="0.75"/><circle cx="80" cy="80" r="46" fill="none" stroke="url(#ag)" stroke-width="2" opacity="0.45"/><circle cx="80" cy="80" r="24" fill="url(#ag)" opacity="0.9"/><circle cx="80" cy="80" r="7" fill="${bg}"/><path d="M44 106 Q62 84 80 106 T116 106" fill="none" stroke="#ffffff" stroke-opacity="0.65" stroke-width="3" stroke-linecap="round"/></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
 function collectShelfItems(json: any): any[] {
@@ -264,11 +360,10 @@ export function parseYtMusicSearchResults(
     }
 
     if (!VALID_REF_ID_RE.test(videoId) || seen.has(videoId)) continue;
-    title = stripProviderMentions(title);
+    title = sanitizeDisplaySongTitle(title);
     artist = stripProviderMentions(artist) || 'Featured Artist';
     if (!title) continue;
-    if (isClutterMusicTitle(title, artist)) continue;
-    if (durationSec > 0 && (durationSec < 45 || durationSec > 900)) continue;
+    if (!isSingleMusicTrack({ title, artist, duration: durationSec })) continue;
 
     seen.add(videoId);
     const dur = durationSec > 0 ? durationSec : 210;

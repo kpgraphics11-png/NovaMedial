@@ -6,9 +6,6 @@ import { getUserPresenceStatus } from '../utils/presence.ts';
 import {
   mergeUniqueMessages,
   canMessageUser,
-  buildWhatsAppDirectUrls,
-  formatWhatsAppDirectUrl,
-  normalizePhoneDigits,
   isBlockedBetween,
   buildChatHistoryFilename,
   formatChatHistoryText,
@@ -29,12 +26,6 @@ interface MessagesViewProps {
   onOpenSharedContent?: (shared: NonNullable<Message['sharedContent']>) => void;
   onViewProfile?: (uid: string) => void;
   onOpenInAppUrl?: (url: string, title?: string) => void;
-  pendingWhatsAppLaunch?: {
-    phone?: string;
-    text?: string;
-    matchedUser?: User | null;
-  } | null;
-  onClearPendingWhatsAppLaunch?: () => void;
   onShowToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
   onConversationsRefresh?: () => void;
 }
@@ -48,8 +39,6 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   onOpenSharedContent,
   onViewProfile,
   onOpenInAppUrl,
-  pendingWhatsAppLaunch,
-  onClearPendingWhatsAppLaunch,
   onShowToast,
   onConversationsRefresh
 }) => {
@@ -65,36 +54,6 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   const [isPartnerTyping, setIsPartnerTyping] = useState(false);
   const [followActionLoading, setFollowActionLoading] = useState(false);
 
-  // Integrated WhatsApp Connect (Interactive In-App Bridge) & Block state
-  const [inboxMode, setInboxMode] = useState<'chats' | 'whatsapp'>('chats');
-  const [waPhoneQuery, setWaPhoneQuery] = useState('');
-  const [waMatchedUsers, setWaMatchedUsers] = useState<User[]>([]);
-  const [waSearching, setWaSearching] = useState(false);
-  const [inAppWhatsAppSession, setInAppWhatsAppSession] = useState<{
-    title: string;
-    phoneDigits: string;
-    presetText: string;
-    webUrl: string;
-    nativeUrl?: string;
-    matchedUser?: User | null;
-  } | null>(null);
-  const [waComposerText, setWaComposerText] = useState('');
-  const [waPhoneDraft, setWaPhoneDraft] = useState('');
-  const [waCountryCode, setWaCountryCode] = useState('91');
-  const [waLocalThreads, setWaLocalThreads] = useState<
-    Record<string, Array<{ id: string; text: string; sender: 'me' | 'them'; timestamp: number }>>
-  >(() => {
-    try {
-      const raw = localStorage.getItem(`nova_wa_threads_${currentUser.uid}`);
-      const parsed = raw ? JSON.parse(raw) : {};
-      return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch {
-      return {};
-    }
-  });
-  const [waLinkedMessages, setWaLinkedMessages] = useState<Message[]>([]);
-  const [waSendingMsg, setWaSendingMsg] = useState(false);
-
   // Full Chat History Controls
   const [showHistoryControls, setShowHistoryControls] = useState(false);
   const [savingHistorySettings, setSavingHistorySettings] = useState(false);
@@ -107,7 +66,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   const [showStickerPicker, setShowStickerPicker] = useState(false);
   const [stickerCategory, setStickerCategory] = useState<StickerItem['category']>('Reactions');
 
-  // Selective chat logs deletion state & active chat WhatsApp tools
+  // Selective chat logs deletion state & active chat tools
   const [selectingConvLogs, setSelectingConvLogs] = useState(false);
   const [selectedConvUids, setSelectedConvUids] = useState<string[]>([]);
   const [selectingMsgLogs, setSelectingMsgLogs] = useState(false);
@@ -121,7 +80,6 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
   useBackInterceptor(showClearConfirm, () => setShowClearConfirm(false));
   useBackInterceptor(!!selectedMessage, () => setSelectedMessage(null));
   useBackInterceptor(showHistoryControls, () => setShowHistoryControls(false));
-  useBackInterceptor(!!inAppWhatsAppSession, () => setInAppWhatsAppSession(null));
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
@@ -340,298 +298,6 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
     return () => clearTimeout(timer);
   }, [searchUserQuery, currentUser.uid]);
 
-  // WhatsApp Phone Number lookup against registered NOVA accounts
-  useEffect(() => {
-    const digits = normalizePhoneDigits(waPhoneQuery);
-    if (digits.length < 4 && waPhoneQuery.trim().length < 2) {
-      setWaMatchedUsers([]);
-      setWaSearching(false);
-      return;
-    }
-    setWaSearching(true);
-    const timer = setTimeout(async () => {
-      try {
-        const res = await api.searchUsers(waPhoneQuery.trim(), currentUser.uid);
-        setWaMatchedUsers(res.filter((u) => u.uid !== currentUser.uid));
-      } catch {
-        setWaMatchedUsers([]);
-      } finally {
-        setWaSearching(false);
-      }
-    }, 150);
-    return () => clearTimeout(timer);
-  }, [waPhoneQuery, currentUser.uid]);
-
-  // Load server-persisted WhatsApp Workspace threads on mount
-  useEffect(() => {
-    let active = true;
-    api.getWhatsAppThreads(currentUser.uid).then((serverThreads) => {
-      if (!active || !serverThreads) return;
-      setWaLocalThreads((prev) => {
-        const merged: Record<string, Array<{ id: string; text: string; sender: 'me' | 'them'; timestamp: number }>> = { ...prev };
-        for (const [k, list] of Object.entries(serverThreads)) {
-          if (!Array.isArray(list)) continue;
-          const existing = Array.isArray(merged[k]) ? merged[k] : [];
-          const byId = new Map<string, { id: string; text: string; sender: 'me' | 'them'; timestamp: number }>();
-          for (const item of [...existing, ...list]) {
-            if (item && item.id) byId.set(item.id, item);
-          }
-          merged[k] = Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
-        }
-        try {
-          localStorage.setItem(`nova_wa_threads_${currentUser.uid}`, JSON.stringify(merged));
-        } catch {}
-        return merged;
-      });
-    });
-    return () => {
-      active = false;
-    };
-  }, [currentUser.uid]);
-
-  // Sync linked NOVA conversation when WhatsApp workspace targets a NOVA account
-  useEffect(() => {
-    const matched = inAppWhatsAppSession?.matchedUser;
-    if (!inAppWhatsAppSession || !matched) {
-      setWaLinkedMessages([]);
-      return;
-    }
-    let active = true;
-    const load = async () => {
-      try {
-        const msgs = await api.getMessages(currentUser.uid, matched.uid);
-        if (active) setWaLinkedMessages(Array.isArray(msgs) ? msgs : []);
-      } catch {}
-    };
-    load();
-    const timer = setInterval(load, 3500);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [inAppWhatsAppSession?.matchedUser?.uid, currentUser.uid]);
-
-  const persistWaLocalThreads = (
-    next: Record<string, Array<{ id: string; text: string; sender: 'me' | 'them'; timestamp: number }>>
-  ) => {
-    setWaLocalThreads(next);
-    try {
-      localStorage.setItem(`nova_wa_threads_${currentUser.uid}`, JSON.stringify(next));
-    } catch {}
-  };
-
-  // Open WhatsApp INSIDE NOVA App (Interactive WhatsApp Bridge — never leaves the app)
-  const openWhatsAppInsideNova = (
-    phone?: string | null,
-    presetText: string = 'Hey! Let us connect on NOVA.',
-    matchedUser?: User | null
-  ) => {
-    const digits = normalizePhoneDigits(phone);
-    const resolvedMatch =
-      matchedUser ||
-      (digits.length >= 7
-        ? conversations.find((c) => {
-            const cDigits = normalizePhoneDigits(c.user?.phone);
-            return cDigits.length >= 7 && (cDigits === digits || cDigits.endsWith(digits.slice(-10)) || digits.endsWith(cDigits.slice(-10)));
-          })?.user ||
-          waMatchedUsers.find((u) => {
-            const uDigits = normalizePhoneDigits(u.phone);
-            return uDigits.length >= 7 && (uDigits === digits || uDigits.endsWith(digits.slice(-10)) || digits.endsWith(uDigits.slice(-10)));
-          }) ||
-          null
-        : null);
-
-    if (digits.length >= 7) {
-      const waFormatted = formatWhatsAppDirectUrl(phone, presetText, waCountryCode, 'wa_me');
-      const waNative = formatWhatsAppDirectUrl(phone, presetText, waCountryCode, 'app_scheme');
-      if (!waFormatted.normalizedDigits) {
-        onShowToast('Please enter a valid WhatsApp phone number.', 'error');
-        return;
-      }
-      const normDigits = waFormatted.normalizedDigits;
-      setWaPhoneDraft(`+${normDigits}`);
-      setWaComposerText(presetText);
-      setInAppWhatsAppSession({
-        title: resolvedMatch
-          ? `${resolvedMatch.fullName} (+${normDigits})`
-          : `WhatsApp +${normDigits}`,
-        phoneDigits: normDigits,
-        presetText,
-        webUrl: waFormatted.href,
-        nativeUrl: waNative.href || undefined,
-        matchedUser: resolvedMatch,
-      });
-
-      // Async directory match by exact phone so registered NOVA friends auto-link live
-      if (!resolvedMatch) {
-        api
-          .searchUsers(normDigits, currentUser.uid)
-          .then((found) => {
-            const phoneFriend = found.find((u) => {
-              const ud = normalizePhoneDigits(u.phone);
-              return ud.length >= 7 && (ud === normDigits || ud.endsWith(normDigits.slice(-10)) || normDigits.endsWith(ud.slice(-10)));
-            });
-            if (phoneFriend) {
-              setInAppWhatsAppSession((prev) =>
-                prev && prev.phoneDigits === normDigits && !prev.matchedUser
-                  ? {
-                      ...prev,
-                      title: `${phoneFriend.fullName} (+${normDigits})`,
-                      matchedUser: phoneFriend
-                    }
-                  : prev
-              );
-            }
-          })
-          .catch(() => {});
-      }
-      return;
-    }
-
-    setWaPhoneDraft('');
-    setWaComposerText(presetText);
-    setInAppWhatsAppSession({
-      title: resolvedMatch ? `${resolvedMatch.fullName} · WhatsApp Bridge` : 'WhatsApp Workspace (Inside NOVA)',
-      phoneDigits: '',
-      presetText,
-      webUrl: formatWhatsAppDirectUrl('', presetText, waCountryCode, 'wa_me').href,
-      nativeUrl: formatWhatsAppDirectUrl('', presetText, waCountryCode, 'app_scheme').href,
-      matchedUser: resolvedMatch,
-    });
-  };
-
-  useEffect(() => {
-    if (!pendingWhatsAppLaunch) return;
-    const launch = pendingWhatsAppLaunch;
-    onClearPendingWhatsAppLaunch?.();
-    setInboxMode('whatsapp');
-    openWhatsAppInsideNova(launch.phone, launch.text || 'Hey! Connecting from NOVA.', launch.matchedUser || null);
-  }, [pendingWhatsAppLaunch]);
-
-  const handleApplyWaPhoneInModal = (e: React.FormEvent) => {
-    e.preventDefault();
-    const digits = normalizePhoneDigits(waPhoneDraft);
-    if (digits.length < 7) {
-      onShowToast('Enter a valid phone number with country code (min 7 digits).', 'error');
-      return;
-    }
-    const waFormatted = formatWhatsAppDirectUrl(waPhoneDraft, waComposerText || 'Hello!', waCountryCode, 'wa_me');
-    const waNative = formatWhatsAppDirectUrl(waPhoneDraft, waComposerText || 'Hello!', waCountryCode, 'app_scheme');
-    const normDigits = waFormatted.normalizedDigits;
-    const foundUser =
-      conversations.find((c) => normalizePhoneDigits(c.user?.phone) === normDigits)?.user ||
-      waMatchedUsers.find((u) => normalizePhoneDigits(u.phone) === normDigits) ||
-      null;
-    setInAppWhatsAppSession((prev) =>
-      prev
-        ? {
-            ...prev,
-            title: foundUser ? `${foundUser.fullName} (+${normDigits})` : `WhatsApp +${normDigits}`,
-            phoneDigits: normDigits,
-            webUrl: waFormatted.href || prev.webUrl,
-            nativeUrl: waNative.href || prev.nativeUrl,
-            matchedUser: foundUser,
-          }
-        : null
-    );
-    if (!foundUser) {
-      api
-        .searchUsers(normDigits, currentUser.uid)
-        .then((found) => {
-          const phoneFriend = found.find((u) => {
-            const ud = normalizePhoneDigits(u.phone);
-            return ud.length >= 7 && (ud === normDigits || ud.endsWith(normDigits.slice(-10)) || normDigits.endsWith(ud.slice(-10)));
-          });
-          if (phoneFriend) {
-            setInAppWhatsAppSession((prev) =>
-              prev && prev.phoneDigits === normDigits
-                ? {
-                    ...prev,
-                    title: `${phoneFriend.fullName} (+${normDigits})`,
-                    matchedUser: phoneFriend
-                  }
-                : prev
-            );
-          }
-        })
-        .catch(() => {});
-    }
-  };
-
-  const handleSendWhatsAppWorkspaceMessage = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!inAppWhatsAppSession || waSendingMsg) return;
-    const text = waComposerText.trim();
-    if (!text) return;
-
-    const matched = inAppWhatsAppSession.matchedUser;
-    if (matched) {
-      setWaSendingMsg(true);
-      setWaComposerText('');
-      try {
-        const sent = await api.sendMessage({
-          senderId: currentUser.uid,
-          receiverId: matched.uid,
-          text,
-        });
-        setWaLinkedMessages((prev) => mergeUniqueMessages(prev, [sent]));
-        fetchConversations();
-      } catch (err: any) {
-        setWaComposerText(text);
-        onShowToast(err?.message || 'Unable to deliver message', 'error');
-      } finally {
-        setWaSendingMsg(false);
-      }
-      return;
-    }
-
-    const threadKey = inAppWhatsAppSession.phoneDigits || 'general_notes';
-    const nextItem = {
-      id: `wa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      text,
-      sender: 'me' as const,
-      timestamp: Date.now(),
-    };
-    const nextThreads = {
-      ...waLocalThreads,
-      [threadKey]: [...(waLocalThreads[threadKey] || []), nextItem],
-    };
-    persistWaLocalThreads(nextThreads);
-    api
-      .sendWhatsAppThreadMessage({
-        uid: currentUser.uid,
-        threadKey,
-        phoneDigits: inAppWhatsAppSession.phoneDigits,
-        text
-      })
-      .then((serverMsgs) => {
-        if (Array.isArray(serverMsgs) && serverMsgs.length > 0) {
-          persistWaLocalThreads({
-            ...nextThreads,
-            [threadKey]: serverMsgs
-          });
-        }
-      })
-      .catch(() => {});
-
-    const updatedUrls = inAppWhatsAppSession.phoneDigits
-      ? buildWhatsAppDirectUrls(inAppWhatsAppSession.phoneDigits, text)
-      : {
-          webUrl: `https://api.whatsapp.com/send/?text=${encodeURIComponent(text)}`,
-          nativeUrl: `whatsapp://send?text=${encodeURIComponent(text)}`,
-        };
-    setInAppWhatsAppSession((prev) =>
-      prev
-        ? {
-            ...prev,
-            presetText: text,
-            webUrl: updatedUrls.webUrl || prev.webUrl,
-            nativeUrl: updatedUrls.nativeUrl || prev.nativeUrl,
-          }
-        : null
-    );
-    setWaComposerText('');
-  };
 
   // Handle typing input change
   const handleInputChange = (val: string) => {
@@ -1100,7 +766,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         data-testid="phone-chat-window"
         className="w-full max-w-5xl h-[calc(100dvh-7.5rem)] lg:h-[min(calc(100dvh-5.5rem),760px)] rounded-2xl sm:rounded-3xl bg-white dark:bg-[#111115] border border-zinc-200/80 dark:border-zinc-800/80 shadow-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-[340px_1fr]"
       >
-        {/* ================= LEFT PANE: INBOX / CHATS + WHATSAPP ================= */}
+        {/* ================= LEFT PANE: INBOX / CHATS ================= */}
         <div
           className={`${
             activeTargetUser ? 'hidden lg:flex' : 'flex'
@@ -1110,11 +776,11 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
                   <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-emerald-500 to-teal-600 text-white flex items-center justify-center shadow-sm">
-                    <i className="fa-brands fa-whatsapp text-base"></i>
+                    <i className="fa-solid fa-comments text-sm"></i>
                   </div>
                   <div>
                     <h2 className="text-sm font-bold font-display text-gray-900 dark:text-white leading-tight">
-                      {inboxMode === 'whatsapp' ? 'WhatsApp Connect' : 'NOVA Chats'}
+                      NOVA Chats
                     </h2>
                     <p className="text-[10px] text-emerald-600 dark:text-emerald-400 font-semibold flex items-center gap-1">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
@@ -1135,40 +801,9 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                   </button>
                 </div>
               </div>
-
-              {/* Mode Switcher: Chats | WhatsApp */}
-              <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-white/80 dark:bg-black/30 border border-gray-200/80 dark:border-gray-800">
-                <button
-                  type="button"
-                  data-testid="inbox-tab-chats"
-                  onClick={() => setInboxMode('chats')}
-                  className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    inboxMode === 'chats'
-                      ? 'bg-zinc-950 text-white dark:bg-white dark:text-zinc-950 shadow-sm'
-                      : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800'
-                  }`}
-                >
-                  <i className="fa-regular fa-comment-dots"></i>
-                  <span>Chats</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="inbox-tab-whatsapp"
-                  onClick={() => setInboxMode('whatsapp')}
-                  className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                    inboxMode === 'whatsapp'
-                      ? 'bg-[#25D366] text-zinc-950 shadow-sm'
-                      : 'text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800'
-                  }`}
-                >
-                  <i className="fa-brands fa-whatsapp text-xs"></i>
-                  <span>WhatsApp</span>
-                </button>
-              </div>
             </div>
 
-            {inboxMode === 'chats' && (
-              <>
+            <>
                 {/* Search to start chat */}
                 <div className="p-3 border-b border-gray-100 dark:border-gray-800 flex-shrink-0">
                   <div className="relative">
@@ -1258,7 +893,7 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                       <i className="fa-regular fa-paper-plane text-2xl text-purple-400 mb-2 block"></i>
                       <p className="font-semibold text-gray-600 dark:text-gray-300">No conversations yet</p>
                       <p className="text-[11px] mt-1 text-gray-400">
-                        Search any registered member above or use WhatsApp tab!
+                        Search any registered member above to start chatting!
                       </p>
                     </div>
                   )}
@@ -1384,183 +1019,6 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                   })}
                 </div>
               </>
-            )}
-
-            {inboxMode === 'whatsapp' && (
-              <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3 no-scrollbar" data-testid="whatsapp-panel">
-                <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 space-y-2.5">
-                  <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                    <i className="fa-brands fa-whatsapp text-sm"></i>
-                    <span>Open WhatsApp Inside NOVA</span>
-                  </p>
-                  <p className="text-[11px] text-gray-600 dark:text-gray-300 leading-relaxed">
-                    Launch WhatsApp Web right inside NOVA without leaving the app, or enter a mobile number to message directly.
-                  </p>
-
-                  <button
-                    type="button"
-                    data-testid="open-whatsapp-web-inapp"
-                    onClick={() => openWhatsAppInsideNova(undefined, 'Hey! Connecting from NOVA.')}
-                    className="w-full py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
-                  >
-                    <i className="fa-brands fa-whatsapp text-sm"></i>
-                    <span>Launch WhatsApp Inside NOVA</span>
-                  </button>
-
-                  <div className="flex items-center gap-1.5">
-                    <select
-                      aria-label="Country code"
-                      data-testid="whatsapp-country-code"
-                      value={waCountryCode}
-                      onChange={(e) => setWaCountryCode(e.target.value)}
-                      className="px-2 py-2 text-xs font-semibold rounded-xl bg-white dark:bg-gray-900 border border-emerald-500/30 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500 shrink-0"
-                    >
-                      <option value="91">+91</option>
-                      <option value="1">+1</option>
-                      <option value="44">+44</option>
-                      <option value="971">+971</option>
-                      <option value="61">+61</option>
-                      <option value="65">+65</option>
-                    </select>
-                    <div className="relative flex-1 min-w-0">
-                      <i className="fa-solid fa-phone absolute left-3 top-1/2 -translate-y-1/2 text-emerald-500 text-xs"></i>
-                      <input
-                        type="tel"
-                        data-testid="whatsapp-phone-input"
-                        value={waPhoneQuery}
-                        onChange={(e) => setWaPhoneQuery(e.target.value)}
-                        placeholder="Enter 10-digit mobile number..."
-                        className="w-full pl-9 pr-3 py-2 text-xs rounded-xl bg-white dark:bg-gray-900 border border-emerald-500/30 text-gray-900 dark:text-white placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                      />
-                    </div>
-                  </div>
-
-                  {normalizePhoneDigits(waPhoneQuery).length >= 7 && (
-                    <button
-                      type="button"
-                      onClick={() => openWhatsAppInsideNova(waPhoneQuery, 'Hey! Let us connect on NOVA & WhatsApp.')}
-                      data-testid="open-whatsapp-direct-link"
-                      className="w-full py-2.5 px-3 rounded-xl bg-[#25D366] hover:bg-[#20bd5a] text-zinc-950 font-bold text-xs flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
-                    >
-                      <i className="fa-brands fa-whatsapp text-sm"></i>
-                      <span>
-                        Chat +{formatWhatsAppDirectUrl(waPhoneQuery, '', waCountryCode).normalizedDigits} Inside NOVA
-                      </span>
-                    </button>
-                  )}
-                </div>
-
-                <div className="space-y-2">
-                  <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500 px-1">
-                    Matching NOVA Accounts
-                  </p>
-                  {waSearching ? (
-                    <div className="py-6 text-center text-xs text-gray-400">
-                      <i className="fa-solid fa-spinner fa-spin mr-1.5"></i> Searching NOVA directory...
-                    </div>
-                  ) : waMatchedUsers.length === 0 ? (
-                    <div className="p-4 rounded-2xl bg-gray-50 dark:bg-gray-900/70 border border-gray-200 dark:border-gray-800 text-center">
-                      <p className="text-xs text-gray-500 dark:text-gray-400">
-                        {normalizePhoneDigits(waPhoneQuery).length >= 4
-                          ? 'No NOVA ID linked to this phone number yet. Open chat inside NOVA above!'
-                          : 'Type at least 4 digits of a mobile number or name to find NOVA accounts.'}
-                      </p>
-                    </div>
-                  ) : (
-                    waMatchedUsers.map((u) => {
-                      const hasPhone = normalizePhoneDigits(u.phone).length >= 7 || Boolean(u.hasPhone);
-                      return (
-                        <div
-                          key={u.uid}
-                          className="p-2.5 rounded-2xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 flex items-center justify-between gap-2"
-                        >
-                          <div
-                            onClick={() => onViewProfile?.(u.uid)}
-                            className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer"
-                          >
-                            <img src={u.avatar} alt={u.fullName} className="w-10 h-10 rounded-full object-cover flex-shrink-0" />
-                            <div className="min-w-0">
-                              <p className="text-xs font-bold text-gray-900 dark:text-white truncate">{u.fullName}</p>
-                              <p className="text-[10px] text-purple-500 truncate">@{u.username}</p>
-                              {u.phone ? (
-                                <p className="text-[10px] text-emerald-500 font-mono truncate">{u.phone}</p>
-                              ) : u.hasPhone ? (
-                                <p className="text-[10px] text-emerald-500/80 truncate">WhatsApp Ready</p>
-                              ) : null}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 flex-shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => onSelectUser(u)}
-                              className="px-2.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[10px] font-bold cursor-pointer"
-                            >
-                              NOVA Chat
-                            </button>
-                            {hasPhone && (
-                              <button
-                                type="button"
-                                onClick={() => openWhatsAppInsideNova(u.phone || waPhoneQuery, `Hey ${u.fullName}!`, u)}
-                                className="w-7 h-7 rounded-lg bg-[#25D366] text-zinc-950 flex items-center justify-center text-xs cursor-pointer"
-                                title="Open WhatsApp inside NOVA"
-                              >
-                                <i className="fa-brands fa-whatsapp"></i>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-
-                {/* Saved WhatsApp Threads Inside NOVA */}
-                {Object.entries(waLocalThreads).filter(([, list]) => Array.isArray(list) && list.length > 0).length > 0 && (
-                  <div className="space-y-2 pt-2 border-t border-gray-200 dark:border-gray-800">
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-gray-500 px-1">
-                      Recent WhatsApp Threads
-                    </p>
-                    {Object.entries(waLocalThreads)
-                      .filter(([, list]) => Array.isArray(list) && list.length > 0)
-                      .sort((a, b) => (b[1][b[1].length - 1]?.timestamp || 0) - (a[1][a[1].length - 1]?.timestamp || 0))
-                      .slice(0, 6)
-                      .map(([threadKey, list]) => {
-                        const last = list[list.length - 1];
-                        const isGeneral = threadKey === 'general_notes';
-                        return (
-                          <button
-                            key={threadKey}
-                            type="button"
-                            data-testid={`wa-recent-thread-${threadKey}`}
-                            onClick={() =>
-                              openWhatsAppInsideNova(
-                                isGeneral ? undefined : threadKey,
-                                last?.text || 'Hey!'
-                              )
-                            }
-                            className="w-full p-2.5 rounded-2xl bg-gray-50 dark:bg-gray-900 hover:bg-emerald-500/10 border border-gray-200 dark:border-gray-800 flex items-center justify-between gap-2.5 text-left cursor-pointer transition-colors"
-                          >
-                            <div className="w-9 h-9 rounded-full bg-[#25D366]/15 text-[#25D366] flex items-center justify-center shrink-0">
-                              <i className="fa-brands fa-whatsapp text-sm"></i>
-                            </div>
-                            <div className="min-w-0 flex-1">
-                              <p className="text-xs font-bold text-gray-900 dark:text-white truncate">
-                                {isGeneral ? 'WhatsApp Quick Notes' : `+${threadKey}`}
-                              </p>
-                              <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
-                                {last?.text || `${list.length} messages`}
-                              </p>
-                            </div>
-                            <span className="text-[10px] font-bold text-emerald-500 shrink-0">
-                              Open
-                            </span>
-                          </button>
-                        );
-                      })}
-                  </div>
-                )}
-              </div>
-            )}
         </div>
 
         {/* ================= RIGHT PANE: ACTIVE CHAT OR DESKTOP WELCOME STAGE ================= */}
@@ -1573,16 +1031,8 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
               NOVA Encrypted Messenger
             </h3>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-sm mt-1.5 leading-relaxed">
-              Pick a conversation from the left rail for instant cross-phone chat, voice notes &amp; stickers — or switch to WhatsApp Connect to chat directly inside NOVA.
+              Pick a conversation from the left rail for instant cross-phone chat, voice notes, stickers &amp; HD calls inside NOVA.
             </p>
-            <button
-              type="button"
-              onClick={() => setInboxMode('whatsapp')}
-              className="mt-5 px-4 py-2 rounded-xl bg-[#25D366] hover:bg-[#20bd5a] text-zinc-950 font-bold text-xs inline-flex items-center gap-2 shadow-sm transition-colors cursor-pointer"
-            >
-              <i className="fa-brands fa-whatsapp text-sm"></i>
-              <span>Open WhatsApp Bridge</span>
-            </button>
           </div>
         ) : (
           <div className="flex flex-1 min-w-0 min-h-0 flex-col bg-[#efeae2] dark:bg-[#0b141a]">
@@ -1724,18 +1174,6 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
                             data-testid="chat-header-dropdown"
                             className="absolute right-0 mt-1.5 w-52 rounded-xl bg-white dark:bg-[#233138] border border-zinc-200 dark:border-[#2a3942] shadow-xl py-1.5 z-40 text-xs"
                           >
-                            <button
-                              type="button"
-                              data-testid="active-chat-whatsapp-btn"
-                              onClick={() => {
-                                setShowHeaderMenu(false);
-                                openWhatsAppInsideNova(targetUserObj.phone, `Hey ${targetUserObj.fullName}!`, targetUserObj);
-                              }}
-                              className="w-full px-3.5 py-2 text-left text-[#111b21] dark:text-[#e9edef] hover:bg-zinc-100 dark:hover:bg-[#182229] flex items-center gap-2.5 cursor-pointer"
-                            >
-                              <i className="fa-brands fa-whatsapp text-[#25D366] w-4 text-center"></i>
-                              <span>Open WhatsApp Bridge</span>
-                            </button>
                             <button
                               type="button"
                               data-testid="toggle-select-msg-logs"
@@ -2731,298 +2169,6 @@ export const MessagesView: React.FC<MessagesViewProps> = ({
         </div>
       )}
 
-      {/* IN-APP WHATSAPP WORKSPACE & LIVE BRIDGE */}
-      {inAppWhatsAppSession && (() => {
-        const activeThreadKey = inAppWhatsAppSession.phoneDigits || 'general_notes';
-        const isLinkedNova = Boolean(inAppWhatsAppSession.matchedUser);
-        const displayMessages = isLinkedNova
-          ? waLinkedMessages
-              .filter((m) => !m.deleted)
-              .map((m) => ({
-                id: m.id,
-                text: m.text || (m.mediaUrl ? '[Media Attachment]' : ''),
-                sender: (m.senderId === currentUser.uid ? 'me' : 'them') as 'me' | 'them',
-                timestamp: m.timestamp,
-              }))
-          : waLocalThreads[activeThreadKey] || [];
-        const activeDraftMsg = waComposerText.trim() || inAppWhatsAppSession.presetText || '';
-        const activeSendUrl = formatWhatsAppDirectUrl(
-          inAppWhatsAppSession.phoneDigits,
-          activeDraftMsg,
-          waCountryCode,
-          'wa_me'
-        ).href;
-        const quickContacts = conversations.filter(
-          (c) => normalizePhoneDigits(c.user?.phone).length >= 7
-        );
-
-        return (
-          <div
-            data-testid="in-app-whatsapp-viewer"
-            className="fixed inset-0 z-[60] bg-black/85 backdrop-blur-sm flex items-center justify-center p-0 sm:p-4"
-          >
-            <div className="w-full h-full sm:h-[90vh] sm:max-w-3xl bg-[#efeae2] dark:bg-[#0b141a] sm:rounded-3xl border border-emerald-500/30 shadow-2xl flex flex-col overflow-hidden">
-              {/* Top WhatsApp Header */}
-              <div className="px-3.5 py-2.5 border-b border-emerald-500/25 bg-[#075E54] text-white flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <button
-                    type="button"
-                    data-testid="close-in-app-whatsapp"
-                    onClick={() => setInAppWhatsAppSession(null)}
-                    className="w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center text-sm cursor-pointer shrink-0"
-                    title="Back to NOVA Chats"
-                  >
-                    <i className="fa-solid fa-arrow-left"></i>
-                  </button>
-                  <div className="w-9 h-9 rounded-xl bg-[#25D366] text-zinc-950 flex items-center justify-center text-base shrink-0">
-                    <i className="fa-brands fa-whatsapp"></i>
-                  </div>
-                  <div className="min-w-0">
-                    <h4 className="text-xs sm:text-sm font-bold truncate">{inAppWhatsAppSession.title}</h4>
-                    <p className="text-[10px] text-emerald-100 truncate">
-                      {isLinkedNova
-                        ? 'Synced Live with NOVA Account'
-                        : inAppWhatsAppSession.phoneDigits
-                        ? `Ready for +${inAppWhatsAppSession.phoneDigits} inside NOVA`
-                        : 'Enter a phone number below or pick a contact'}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {inAppWhatsAppSession.matchedUser && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const u = inAppWhatsAppSession.matchedUser!;
-                        setInAppWhatsAppSession(null);
-                        onSelectUser(u);
-                      }}
-                      className="px-2.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
-                    >
-                      NOVA Chat
-                    </button>
-                  )}
-                  {!isLinkedNova && (waLocalThreads[activeThreadKey]?.length || 0) > 0 && (
-                    <button
-                      type="button"
-                      data-testid="wa-clear-thread-btn"
-                      onClick={() => {
-                        const next = { ...waLocalThreads };
-                        delete next[activeThreadKey];
-                        persistWaLocalThreads(next);
-                        api.clearWhatsAppThread(currentUser.uid, activeThreadKey).catch(() => {});
-                        onShowToast('WhatsApp thread cleared.', 'info');
-                      }}
-                      className="px-2.5 py-1.5 rounded-xl bg-white/15 hover:bg-rose-600 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap"
-                      title="Clear WhatsApp Thread"
-                    >
-                      Clear
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    data-testid="wa-launch-inapp-btn"
-                    onClick={() => {
-                      const summaryText =
-                        displayMessages.length > 0
-                          ? displayMessages.map((m) => m.text).join('\n')
-                          : activeDraftMsg || 'Hey! Connecting from NOVA.';
-                      navigator.clipboard?.writeText(summaryText).catch(() => {});
-                      onShowToast('Thread copied — WhatsApp Bridge active inside NOVA!', 'success');
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl bg-[#25D366] hover:bg-[#20bd5a] text-zinc-950 text-[11px] font-bold flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                    title="Copy WhatsApp Thread"
-                  >
-                    <i className="fa-brands fa-whatsapp"></i>
-                    <span className="hidden sm:inline">Copy Thread</span>
-                    <span className="sm:hidden">Copy</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setInAppWhatsAppSession(null)}
-                    aria-label="Close WhatsApp workspace"
-                    className="w-8 h-8 rounded-xl bg-white/15 hover:bg-rose-600 flex items-center justify-center text-xs cursor-pointer"
-                  >
-                    <i className="fa-solid fa-xmark"></i>
-                  </button>
-                </div>
-              </div>
-
-              {/* Recipient Number Switcher + Quick Contacts */}
-              <div className="px-3.5 py-2.5 bg-white dark:bg-[#111b21] border-b border-zinc-200 dark:border-zinc-800 space-y-2 shrink-0">
-                <form onSubmit={handleApplyWaPhoneInModal} className="flex items-center gap-2">
-                  <div className="relative flex-1 min-w-0">
-                    <i className="fa-solid fa-phone absolute left-3 top-1/2 -translate-y-1/2 text-emerald-500 text-xs"></i>
-                    <input
-                      type="tel"
-                      data-testid="wa-modal-phone-input"
-                      value={waPhoneDraft}
-                      onChange={(e) => setWaPhoneDraft(e.target.value)}
-                      placeholder="Set WhatsApp mobile number (e.g. +91 9876543210)"
-                      className="w-full pl-8 pr-3 py-2 rounded-xl bg-zinc-100 dark:bg-[#1f2c34] border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    data-testid="wa-modal-set-phone-btn"
-                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer shrink-0 whitespace-nowrap"
-                  >
-                    Switch Number
-                  </button>
-                </form>
-
-                {quickContacts.length > 0 && (
-                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                    <span className="text-[10px] font-bold uppercase text-zinc-400 shrink-0 mr-1">
-                      Contacts:
-                    </span>
-                    {quickContacts.slice(0, 8).map((c) => {
-                      const cDigits = normalizePhoneDigits(c.user.phone);
-                      const isActiveContact = cDigits === inAppWhatsAppSession.phoneDigits;
-                      return (
-                        <button
-                          key={c.user.uid}
-                          type="button"
-                          onClick={() => openWhatsAppInsideNova(c.user.phone, '', c.user)}
-                          className={`px-2.5 py-1 rounded-full text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
-                            isActiveContact
-                              ? 'bg-emerald-600 text-white border-emerald-500'
-                              : 'bg-zinc-100 dark:bg-[#1f2c34] text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-700 hover:border-emerald-500'
-                          }`}
-                        >
-                          <img src={c.user.avatar} alt="" className="w-4 h-4 rounded-full object-cover" />
-                          <span>{c.user.fullName}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {/* Interactive WhatsApp Message Stream */}
-              <div
-                data-testid="wa-thread-messages"
-                className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-5 space-y-2.5 bg-[#efeae2] dark:bg-[#0b141a]"
-              >
-                <div className="max-w-md mx-auto text-center px-3 py-2 rounded-xl bg-white/85 dark:bg-[#182229] text-[11px] text-zinc-600 dark:text-zinc-300 shadow-sm">
-                  {isLinkedNova
-                    ? `Live messages sent here sync directly with ${inAppWhatsAppSession.matchedUser!.fullName}'s NOVA chat and can also be forwarded to WhatsApp anytime.`
-                    : inAppWhatsAppSession.phoneDigits
-                    ? `Chatting with +${inAppWhatsAppSession.phoneDigits} inside NOVA. Your thread stays synced across sessions inside NOVA.`
-                    : 'Enter a mobile number above or send a quick message below.'}
-                </div>
-
-                {displayMessages.length === 0 ? (
-                  <div className="py-10 text-center space-y-2.5">
-                    <div className="w-12 h-12 rounded-2xl bg-[#25D366]/15 text-[#25D366] flex items-center justify-center mx-auto text-xl">
-                      <i className="fa-brands fa-whatsapp"></i>
-                    </div>
-                    <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-                      No messages in this thread yet
-                    </p>
-                    <div className="flex flex-wrap justify-center gap-1.5 pt-1">
-                      {['Hey! Connecting on NOVA', 'Namaste 🙏', 'Call me when free'].map((tpl) => (
-                        <button
-                          key={tpl}
-                          type="button"
-                          onClick={() => setWaComposerText(tpl)}
-                          className="px-3 py-1 rounded-full bg-white dark:bg-[#1f2c34] border border-zinc-200 dark:border-zinc-700 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:border-emerald-500 cursor-pointer"
-                        >
-                          {tpl}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : (
-                  displayMessages.map((msg) => (
-                    <div
-                      key={msg.id}
-                      data-testid={`wa-msg-${msg.id}`}
-                      className={`flex ${msg.sender === 'me' ? 'justify-end' : 'justify-start'}`}
-                    >
-                      <div
-                        className={`max-w-[82%] sm:max-w-[70%] px-3.5 py-2 rounded-2xl shadow-sm text-xs sm:text-sm space-y-1 ${
-                          msg.sender === 'me'
-                            ? 'bg-[#d9fdd3] dark:bg-[#005c4b] text-zinc-900 dark:text-white rounded-tr-sm'
-                            : 'bg-white dark:bg-[#202c33] text-zinc-900 dark:text-white rounded-tl-sm'
-                        }`}
-                      >
-                        <p className="whitespace-pre-wrap break-words leading-relaxed">
-                          {extractUrlsFromText(msg.text || '').map((seg, sIdx) =>
-                            seg.type === 'url' ? (
-                              <button
-                                key={sIdx}
-                                type="button"
-                                onClick={() => onOpenInAppUrl?.(seg.value, seg.value)}
-                                className="underline font-semibold text-sky-600 dark:text-[#53bdeb] hover:opacity-80 cursor-pointer break-all text-left inline"
-                              >
-                                {seg.value}
-                              </button>
-                            ) : (
-                              <React.Fragment key={sIdx}>{seg.value}</React.Fragment>
-                            )
-                          )}
-                        </p>
-                        <div className="flex items-center justify-end gap-1.5 text-[10px] opacity-65">
-                          <span className="tabular-nums">
-                            {new Date(msg.timestamp).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </span>
-                          {msg.sender === 'me' && (
-                            <i className="fa-solid fa-check-double text-sky-400"></i>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-
-              {/* Bottom Interactive WhatsApp Message Input Bar */}
-              <form
-                onSubmit={handleSendWhatsAppWorkspaceMessage}
-                className="px-3 py-2.5 bg-[#f0f2f5] dark:bg-[#202c33] border-t border-zinc-200 dark:border-zinc-800 flex items-center gap-2 shrink-0"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    const summary =
-                      displayMessages.length > 0
-                        ? displayMessages.map((m) => m.text).join('\n')
-                        : waComposerText || inAppWhatsAppSession.presetText;
-                    navigator.clipboard?.writeText(summary).catch(() => {});
-                    onShowToast('Thread text copied!', 'success');
-                  }}
-                  title="Copy chat text"
-                  className="w-9 h-9 rounded-full bg-white dark:bg-[#2a3942] text-zinc-600 dark:text-zinc-200 hover:text-emerald-500 flex items-center justify-center text-xs cursor-pointer shrink-0"
-                >
-                  <i className="fa-regular fa-copy"></i>
-                </button>
-                <input
-                  type="text"
-                  data-testid="wa-workspace-input"
-                  value={waComposerText}
-                  onChange={(e) => setWaComposerText(e.target.value)}
-                  placeholder="Type a message..."
-                  className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-white dark:bg-[#2a3942] border border-zinc-200 dark:border-zinc-700 text-xs sm:text-sm text-zinc-900 dark:text-white placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-[#25D366]"
-                />
-                <button
-                  type="submit"
-                  data-testid="wa-workspace-send-btn"
-                  disabled={!waComposerText.trim() || waSendingMsg}
-                  aria-label="Send WhatsApp message"
-                  className="w-10 h-10 rounded-full bg-[#25D366] hover:bg-[#20bd5a] disabled:opacity-45 text-zinc-950 flex items-center justify-center text-sm shadow-sm cursor-pointer shrink-0"
-                >
-                  <i className={`fa-solid ${waSendingMsg ? 'fa-spinner fa-spin' : 'fa-paper-plane'}`}></i>
-                </button>
-              </form>
-            </div>
-          </div>
-        );
-      })()}
     </div>
   );
 };

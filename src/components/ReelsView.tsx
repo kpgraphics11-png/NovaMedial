@@ -28,6 +28,12 @@ import { MediaEditorStudio } from './MediaEditorStudio.tsx';
 import { SmartVideo } from './SmartVideo.tsx';
 import { VideoTrimmerControl } from './VideoTrimmerControl.tsx';
 import { DEFAULT_MEDIA_TRANSFORM } from '../utils/mediaEditor.ts';
+import {
+  getReelGiftCounts,
+  getSavedReelIds,
+  incrementReelGift,
+  toggleSavedReel
+} from '../utils/superAppFeatures.ts';
 
 interface ReelsViewProps {
   currentUser: User;
@@ -39,7 +45,6 @@ interface ReelsViewProps {
   initialReelId?: string | null;
   onClearInitialReel?: () => void;
   onBackToFeed?: () => void;
-  onOpenWhatsAppInsideNova?: (phone?: string, text?: string) => void;
   onShowToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -53,7 +58,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   initialReelId,
   onClearInitialReel,
   onBackToFeed,
-  onOpenWhatsAppInsideNova,
   onShowToast
 }) => {
   const [internalReels, setInternalReels] = useState<Reel[]>([]);
@@ -81,6 +85,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
   const [showViewersModal, setShowViewersModal] = useState(false);
   const [shareContent, setShareContent] = useState<ShareableContentPayload | null>(null);
   const [requestingDownload, setRequestingDownload] = useState(false);
+  const [savedReelIds, setSavedReelIds] = useState<string[]>(() => getSavedReelIds(currentUser.uid));
+  const [giftCounts, setGiftCounts] = useState<Record<string, number>>(() => getReelGiftCounts());
+  const [giftBurst, setGiftBurst] = useState(false);
 
   // Upload & Edit Reel state
   const [stagedVideo, setStagedVideo] = useState<string | null>(null);
@@ -287,9 +294,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
       : null;
 
     if (normalizedSong?.url) {
-      const proxyUrl = resolveProxiedMusicUrl(normalizedSong.url);
-      let usedProxy = false;
-      const audio = new Audio(normalizedSong.url);
+      const proxyUrl = resolveProxiedMusicUrl(normalizedSong.url, normalizedSong.title, normalizedSong.artist);
+      const primaryUrl = normalizedSong.url.startsWith('nova-ref://') ? (proxyUrl || normalizedSong.url) : normalizedSong.url;
+      let usedProxy = primaryUrl === proxyUrl;
+      const audio = new Audio(primaryUrl);
       audio.preload = 'auto';
       const startAt = normalizedSong.startTime;
       const isFullAudio = Boolean(
@@ -440,9 +448,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
           audioRef.current.src = '';
         } catch {}
       }
-      const proxyUrl = resolveProxiedMusicUrl(active.song.url);
-      let usedProxy = false;
-      const audio = new Audio(active.song.url);
+      const proxyUrl = resolveProxiedMusicUrl(active.song.url, active.song.title, active.song.artist);
+      const primaryUrl = active.song.url.startsWith('nova-ref://') ? (proxyUrl || active.song.url) : active.song.url;
+      let usedProxy = primaryUrl === proxyUrl;
+      const audio = new Audio(primaryUrl);
       audio.preload = 'auto';
       audio.muted = isMuted;
       const safeSpeed = clampNativeVideoSpeed(reelSpeed);
@@ -832,94 +841,16 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
           </button>
         </div>
       ) : (
-        /* 9:16 Vertical Video Player with Default Fit Mode */
-        <div className="relative w-full h-[calc(100dvh-11rem)] sm:h-auto sm:aspect-[9/16] sm:max-h-[82vh] bg-black rounded-none sm:rounded-2xl overflow-hidden shadow-xl flex items-center justify-center border-y sm:border border-zinc-800">
-          {currentReel && (
-            <EditedMediaStage
-              mediaEdit={currentReel.mediaEdit}
-              filter={currentReel.filter}
-              className="w-full h-full"
-              stageClassName="w-full h-full"
-            >
-              <SmartVideo
-                videoRefExternal={videoRef}
-                priorityPlayer
-                key={currentReel.id}
-                src={currentReel.videoUrl}
-                videoTrim={currentReel.mediaEdit?.videoTrim}
-                autoPlay
-                loop
-                playsInline
-                preload="auto"
-                muted={isMuted || !!currentReel.song?.url || hasReelMultiSegments}
-                fallbackLabel="NOVA Reel"
-                onLoadedMetadata={(e) => {
-                  const dur = e.currentTarget.duration;
-                  const finiteDur = dur && isFinite(dur) && dur > 0 ? dur : undefined;
-                  const safeTrim = sanitizeVideoTrimRange(currentReel.mediaEdit?.videoTrim, finiteDur);
-                  if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
-                    setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
-                  } else if (finiteDur) {
-                    setVideoDurationSec(finiteDur);
-                  }
-                  try {
-                    e.currentTarget.playbackRate = clampNativeVideoSpeed(reelSpeed);
-                  } catch {}
-                }}
-                onDurationChange={(e) => {
-                  const dur = e.currentTarget.duration;
-                  if (dur && isFinite(dur) && dur > 0) {
-                    const safeTrim = sanitizeVideoTrimRange(currentReel.mediaEdit?.videoTrim, dur);
-                    if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
-                      setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
-                    } else {
-                      setVideoDurationSec(dur);
-                    }
-                  }
-                }}
-                onCanPlay={(e) => {
-                  const spd = clampNativeVideoSpeed(reelSpeed);
-                  if (Math.abs(e.currentTarget.playbackRate - spd) > 0.01) {
-                    try { e.currentTarget.playbackRate = spd; } catch {}
-                  }
-                }}
-                onPlaying={(e) => {
-                  const spd = clampNativeVideoSpeed(reelSpeed);
-                  if (Math.abs(e.currentTarget.playbackRate - spd) > 0.01) {
-                    try { e.currentTarget.playbackRate = spd; } catch {}
-                  }
-                }}
-                onRateChange={(e) => {
-                  const spd = clampNativeVideoSpeed(reelSpeed);
-                  if (Math.abs(e.currentTarget.playbackRate - spd) > 0.05) {
-                    try { e.currentTarget.playbackRate = spd; } catch {}
-                  }
-                }}
-                onPlay={(e) => {
-                  try {
-                    e.currentTarget.playbackRate = clampNativeVideoSpeed(reelSpeed);
-                  } catch {}
-                }}
-                onClick={togglePlay}
-                filter={currentReel.filter || 'none'}
-                className={`w-full h-full cursor-pointer bg-black ${
-                  videoFitMode === 'fill' ||
-                  (currentReel.mediaEdit?.transform?.cropAspect &&
-                    currentReel.mediaEdit.transform.cropAspect !== 'original')
-                    ? 'object-cover'
-                    : 'object-contain'
-                }`}
-              />
-            </EditedMediaStage>
-          )}
-
-          {/* Top Controls */}
-          <div className="absolute top-3.5 left-3.5 right-3.5 flex items-center justify-between z-10">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-white bg-black/70 px-2.5 py-1 rounded-lg border border-white/10 tabular-nums">
+        /* Clean 3-Tier Reel Cinema Player: Top Toolbar + Unobstructed Video Stage + Bottom Action Dock */
+        <div className="relative w-full h-[calc(100dvh-10.5rem)] sm:h-[84vh] sm:max-h-[820px] bg-[#0b0f19] rounded-none sm:rounded-2xl overflow-hidden shadow-xl flex flex-col border-y sm:border border-zinc-800">
+          {/* DEDICATED TOP TOOLBAR (Never overlaps video subject) */}
+          <div className="flex-shrink-0 px-3 py-2 bg-[#0b0f19] border-b border-white/10 flex items-center justify-between gap-2 z-20">
+            <div className="flex items-center gap-2 text-[11px] text-slate-300 tabular-nums">
+              <span className="font-semibold text-white">
                 {currentIndex + 1} / {visibleReels.length}
               </span>
-              <span className="text-[11px] font-mono text-white/90 bg-black/70 px-2 py-1 rounded-lg border border-white/10 tabular-nums">
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="font-mono text-slate-300">
                 {formatMusicTime(currentSec)} / {formatMusicTime(totalSec)}
               </span>
             </div>
@@ -931,10 +862,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   data-testid="reel-speed-btn"
                   aria-label={`Playback speed ${reelSpeed}x`}
                   onClick={() => setShowReelSpeedMenu((prev) => !prev)}
-                  className={`h-8 px-2.5 rounded-lg backdrop-blur-md text-[11px] font-bold flex items-center gap-1 border transition-colors cursor-pointer ${
+                  className={`h-7 px-2 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition-colors cursor-pointer ${
                     reelSpeed !== 1
                       ? 'bg-red-600/90 text-white border-red-400'
-                      : 'bg-black/55 text-white border-white/10 hover:bg-black/75'
+                      : 'bg-white/[0.06] text-white border-white/10 hover:bg-white/15'
                   }`}
                   title="Adjust Reel playback speed (0.25x to 4x)"
                 >
@@ -944,7 +875,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                 {showReelSpeedMenu && (
                   <div
                     data-testid="reel-speed-menu"
-                    className="absolute right-0 top-9 z-30 bg-zinc-950/95 border border-white/15 rounded-xl p-1.5 shadow-xl flex items-center gap-1 flex-wrap w-48"
+                    className="absolute right-0 top-8 z-40 bg-zinc-950/95 border border-white/15 rounded-xl p-1.5 shadow-xl flex items-center gap-1 flex-wrap w-48"
                   >
                     {[0.5, 1, 1.5, 2, 3, 4].map((spd) => (
                       <button
@@ -972,10 +903,10 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                 type="button"
                 aria-label="Toggle video fit mode"
                 onClick={() => setVideoFitMode((m) => (m === 'fit' ? 'fill' : 'fit'))}
-                className="h-8 px-2.5 rounded-lg bg-black/55 backdrop-blur-md text-white text-[11px] font-semibold flex items-center gap-1.5 border border-white/10 hover:bg-black/75 transition-colors cursor-pointer"
+                className="h-7 px-2 rounded-lg bg-white/[0.06] text-white text-[11px] font-semibold flex items-center gap-1 border border-white/10 hover:bg-white/15 transition-colors cursor-pointer"
                 title={videoFitMode === 'fit' ? 'Switch to Fill Screen' : 'Switch to Fit Entire Video'}
               >
-                <i className={`fa-solid ${videoFitMode === 'fit' ? 'fa-expand' : 'fa-compress'}`}></i>
+                <i className={`fa-solid ${videoFitMode === 'fit' ? 'fa-expand' : 'fa-compress'} text-[10px]`}></i>
                 <span>{videoFitMode === 'fit' ? 'Fit' : 'Fill'}</span>
               </button>
 
@@ -987,7 +918,7 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     onClick={handleOpenEditReel}
                     title="Edit Reel (Crop, Tilt, Stickers, Caption)"
                     aria-label="Edit Reel"
-                    className="w-8 h-8 rounded-lg bg-purple-600/85 backdrop-blur text-white flex items-center justify-center text-xs hover:bg-purple-600 transition-colors cursor-pointer"
+                    className="w-7 h-7 rounded-lg bg-purple-600/80 text-white flex items-center justify-center text-[11px] hover:bg-purple-600 transition-colors cursor-pointer"
                   >
                     <i className="fa-solid fa-pen"></i>
                   </button>
@@ -995,7 +926,8 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     type="button"
                     onClick={handleDeleteReel}
                     title="Delete Reel"
-                    className="w-8 h-8 rounded-lg bg-red-600/85 backdrop-blur text-white flex items-center justify-center text-xs hover:bg-red-600 transition-colors cursor-pointer"
+                    aria-label="Delete Reel"
+                    className="w-7 h-7 rounded-lg bg-red-600/80 text-white flex items-center justify-center text-[11px] hover:bg-red-600 transition-colors cursor-pointer"
                   >
                     <i className="fa-solid fa-trash-can"></i>
                   </button>
@@ -1007,9 +939,9 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                   aria-label="Stop Song"
                   onClick={handleStopMusic}
                   title="Stop Music"
-                  className="h-8 px-2 rounded-lg bg-rose-600/85 backdrop-blur text-white flex items-center justify-center gap-1 text-[11px] font-semibold border border-white/10 hover:bg-rose-600 transition-colors cursor-pointer"
+                  className="h-7 px-2 rounded-lg bg-rose-600/90 text-white flex items-center justify-center gap-1 text-[11px] font-semibold hover:bg-rose-600 transition-colors cursor-pointer"
                 >
-                  <i className="fa-solid fa-stop"></i>
+                  <i className="fa-solid fa-stop text-[9px]"></i>
                   <span className="hidden xs:inline">Stop</span>
                 </button>
               )}
@@ -1025,219 +957,323 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
                     audioRef.current.play().then(() => setIsAudioBlocked(false)).catch(() => {});
                   }
                 }}
-                className="w-8 h-8 rounded-lg bg-black/55 backdrop-blur text-white flex items-center justify-center text-xs border border-white/10 hover:bg-black/75 transition-colors cursor-pointer"
+                className="w-7 h-7 rounded-lg bg-white/[0.06] text-white flex items-center justify-center text-[11px] border border-white/10 hover:bg-white/15 transition-colors cursor-pointer"
               >
                 <i className={`fa-solid ${isMuted || isAudioBlocked ? 'fa-volume-xmark text-red-400' : 'fa-volume-high'}`}></i>
               </button>
             </div>
           </div>
 
-          {/* Right Sidebar Actions */}
-          <div className="absolute right-3 bottom-24 flex flex-col items-center gap-3 z-10">
-            <button
-              type="button"
-              onClick={handleLike}
-              className="flex flex-col items-center gap-0.5 group cursor-pointer"
-            >
-              <div
-                className={`w-10 h-10 rounded-full bg-black/55 backdrop-blur-md flex items-center justify-center text-base border border-white/10 transition-transform group-hover:scale-105 ${
-                  isLiked ? 'text-rose-500' : 'text-white'
-                }`}
+          {/* CENTER VIDEO STAGE (100% unobstructed) */}
+          <div className="flex-1 min-h-0 relative w-full bg-black flex items-center justify-center overflow-hidden">
+            {currentReel && (
+              <EditedMediaStage
+                mediaEdit={currentReel.mediaEdit}
+                filter={currentReel.filter}
+                className="w-full h-full"
+                stageClassName="w-full h-full"
               >
-                <i className="fa-solid fa-heart"></i>
-              </div>
-              <span className="text-[10px] font-semibold text-white tabular-nums drop-shadow">
-                {(currentReel?.likes || []).length}
-              </span>
-            </button>
+                <SmartVideo
+                  videoRefExternal={videoRef}
+                  priorityPlayer
+                  key={currentReel.id}
+                  src={currentReel.videoUrl}
+                  videoTrim={currentReel.mediaEdit?.videoTrim}
+                  autoPlay
+                  loop
+                  playsInline
+                  preload="auto"
+                  muted={isMuted || !!currentReel.song?.url || hasReelMultiSegments}
+                  fallbackLabel="NOVA Reel"
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    const finiteDur = dur && isFinite(dur) && dur > 0 ? dur : undefined;
+                    const safeTrim = sanitizeVideoTrimRange(currentReel.mediaEdit?.videoTrim, finiteDur);
+                    if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
+                      setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
+                    } else if (finiteDur) {
+                      setVideoDurationSec(finiteDur);
+                    }
+                    try {
+                      e.currentTarget.playbackRate = clampNativeVideoSpeed(reelSpeed);
+                    } catch {}
+                  }}
+                  onDurationChange={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (dur && isFinite(dur) && dur > 0) {
+                      const safeTrim = sanitizeVideoTrimRange(currentReel.mediaEdit?.videoTrim, dur);
+                      if (safeTrim && safeTrim.endSec > safeTrim.startSec) {
+                        setVideoDurationSec(Math.min(60, Math.max(1, safeTrim.endSec - safeTrim.startSec)));
+                      } else {
+                        setVideoDurationSec(dur);
+                      }
+                    }
+                  }}
+                  onCanPlay={(e) => {
+                    const spd = clampNativeVideoSpeed(reelSpeed);
+                    if (Math.abs(e.currentTarget.playbackRate - spd) > 0.01) {
+                      try { e.currentTarget.playbackRate = spd; } catch {}
+                    }
+                  }}
+                  onPlaying={(e) => {
+                    const spd = clampNativeVideoSpeed(reelSpeed);
+                    if (Math.abs(e.currentTarget.playbackRate - spd) > 0.01) {
+                      try { e.currentTarget.playbackRate = spd; } catch {}
+                    }
+                  }}
+                  onRateChange={(e) => {
+                    const spd = clampNativeVideoSpeed(reelSpeed);
+                    if (Math.abs(e.currentTarget.playbackRate - spd) > 0.05) {
+                      try { e.currentTarget.playbackRate = spd; } catch {}
+                    }
+                  }}
+                  onPlay={(e) => {
+                    try {
+                      e.currentTarget.playbackRate = clampNativeVideoSpeed(reelSpeed);
+                    } catch {}
+                  }}
+                  onClick={togglePlay}
+                  filter={currentReel.filter || 'none'}
+                  className={`w-full h-full cursor-pointer bg-black ${
+                    videoFitMode === 'fill' ||
+                    (currentReel.mediaEdit?.transform?.cropAspect &&
+                      currentReel.mediaEdit.transform.cropAspect !== 'original')
+                      ? 'object-cover'
+                      : 'object-contain'
+                  }`}
+                />
+              </EditedMediaStage>
+            )}
 
-            {isOwnReel ? (
+            {isAudioBlocked && !isMusicStopped && (currentReel?.song?.url || hasReelMultiSegments) && (
               <button
                 type="button"
-                data-testid="reel-viewers-btn"
-                aria-label="View Reel Viewers"
-                onClick={() => setShowViewersModal(true)}
-                className="flex flex-col items-center gap-0.5 group cursor-pointer"
-                title="See who watched and how many times"
+                onClick={() => {
+                  setIsMuted(false);
+                  if (audioRef.current) {
+                    audioRef.current.muted = false;
+                    audioRef.current.play().then(() => setIsAudioBlocked(false)).catch(() => {});
+                  }
+                }}
+                className="absolute bottom-3 right-3 z-20 text-[11px] font-bold px-3 py-1.5 rounded-xl bg-amber-500 text-white shadow-lg cursor-pointer"
               >
-                <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md text-white flex items-center justify-center text-base border border-white/10 transition-transform group-hover:scale-105">
-                  <i className="fa-solid fa-eye"></i>
-                </div>
-                <span className="text-[10px] font-semibold text-white tabular-nums drop-shadow">
-                  {totalViewsCount}
-                </span>
+                <i className="fa-solid fa-volume-high mr-1"></i>
+                Tap for Sound
               </button>
-            ) : (
-              <div
-                data-testid="reel-views-count"
-                className="flex flex-col items-center gap-0.5"
-                title="Total views"
-              >
-                <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md text-white flex items-center justify-center text-base border border-white/10">
-                  <i className="fa-solid fa-eye"></i>
-                </div>
-                <span className="text-[10px] font-semibold text-white tabular-nums drop-shadow">
-                  {totalViewsCount}
-                </span>
+            )}
+
+            {giftBurst && (
+              <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center">
+                <span className="text-7xl nova-heart-burst select-none">🎁</span>
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={handleShareReel}
-              className="flex flex-col items-center gap-0.5 group cursor-pointer"
-              title="Share Reel on NOVA or Link"
-            >
-              <div className="w-10 h-10 rounded-full bg-black/55 backdrop-blur-md text-white flex items-center justify-center text-base border border-white/10 transition-transform group-hover:scale-105">
-                <i className="fa-solid fa-share-nodes"></i>
-              </div>
-              <span className="text-[10px] font-semibold text-white drop-shadow">Share</span>
-            </button>
+            {/* Reel Nav Buttons */}
+            {visibleReels.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  aria-label="Previous Reel"
+                  onClick={() => setCurrentIndex((i) => (i > 0 ? i - 1 : visibleReels.length - 1))}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 text-white flex items-center justify-center text-xs transition-colors cursor-pointer z-10"
+                >
+                  <i className="fa-solid fa-chevron-up"></i>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Next Reel"
+                  onClick={() => setCurrentIndex((i) => (i < visibleReels.length - 1 ? i + 1 : 0))}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 hover:bg-black/75 text-white flex items-center justify-center text-xs transition-colors cursor-pointer z-10"
+                >
+                  <i className="fa-solid fa-chevron-down"></i>
+                </button>
+              </>
+            )}
 
-            <button
-              type="button"
-              disabled={requestingDownload}
-              onClick={handleDownloadReel}
-              className="flex flex-col items-center gap-0.5 group cursor-pointer disabled:opacity-60"
-              title={
-                downloadState === 'owner' || downloadState === 'approved'
-                  ? 'Download Reel'
-                  : downloadState === 'pending'
-                  ? 'Waiting for Owner Approval'
-                  : 'Request Download Permission'
-              }
-            >
+            {/* Reel Progress Bar */}
+            <div className="absolute bottom-0 left-0 right-0 h-1 bg-white/20 z-20 overflow-hidden">
               <div
-                className={`w-10 h-10 rounded-full bg-black/55 backdrop-blur-md flex items-center justify-center text-base border border-white/10 transition-transform group-hover:scale-105 ${
-                  downloadState === 'approved'
-                    ? 'text-emerald-400'
-                    : downloadState === 'pending'
-                    ? 'text-amber-400'
-                    : 'text-white'
-                }`}
-              >
-                <i
-                  className={`fa-solid ${
-                    requestingDownload
-                      ? 'fa-spinner fa-spin'
-                      : downloadState === 'pending'
-                      ? 'fa-clock'
-                      : 'fa-download'
-                  }`}
-                ></i>
-              </div>
-              <span className="text-[10px] font-semibold text-white drop-shadow">
-                {downloadState === 'pending'
-                  ? 'Pending'
-                  : downloadState === 'approved'
-                  ? 'Approved'
-                  : 'Save'}
-              </span>
-            </button>
+                ref={progressBarRef}
+                className="h-full w-full bg-white origin-left will-change-transform"
+                style={{ transform: 'scaleX(0)' }}
+              />
+            </div>
           </div>
 
-          {/* Bottom Info Overlay */}
+          {/* DEDICATED BOTTOM REEL INFO & ACTIONS DOCK */}
           {currentReel && (
-            <div className="absolute bottom-3 left-3 right-16 z-10 text-white bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 rounded-xl">
-              <div className="flex items-center gap-2 mb-1.5">
-                <img
-                  src={currentReel.authorAvatar}
-                  alt={currentReel.authorName}
-                  className="w-8 h-8 rounded-full object-cover border border-white/30"
-                />
-                <div>
-                  <span className="font-semibold text-sm block leading-tight">
-                    {currentReel.authorName}
-                  </span>
-                  <span className="text-xs text-zinc-300">@{currentReel.authorUsername}</span>
+            <div className="flex-shrink-0 px-3 py-2.5 bg-[#0d111d] border-t border-white/10 space-y-2 z-20">
+              <div className="flex items-start justify-between gap-2.5">
+                <div className="flex items-center gap-2 min-w-0 flex-1">
+                  <img
+                    src={currentReel.authorAvatar}
+                    alt={currentReel.authorName}
+                    className="w-8 h-8 rounded-full object-cover border border-white/25 flex-shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <span className="font-semibold text-white truncate">{currentReel.authorName}</span>
+                      <span className="text-slate-400 truncate">@{currentReel.authorUsername}</span>
+                    </div>
+                    {currentReel.caption && (
+                      <p className={`text-[11px] text-slate-200 truncate mt-0.5 ${getCaptionEffectClass(currentReel.captionEffect)}`}>
+                        {currentReel.caption}
+                      </p>
+                    )}
+                  </div>
                 </div>
-              </div>
-              <p className={`text-xs text-white/95 mb-2 ${getCaptionEffectClass(currentReel.captionEffect)}`}>{currentReel.caption}</p>
-              <div className="flex flex-wrap items-center gap-2">
+
+                {/* Attached Song + Spinning Vinyl Disc */}
                 <div
                   data-testid="reel-song-badge"
-                  className="flex items-center gap-1.5 text-xs text-white/90 bg-black/50 backdrop-blur-sm px-2.5 py-1 rounded-lg w-fit border border-white/10"
+                  className="flex items-center gap-2 px-2.5 py-1 rounded-xl bg-white/[0.05] border border-white/10 max-w-[48%] flex-shrink-0"
                 >
-                  <i className="fa-solid fa-music text-[10px] text-zinc-300"></i>
-                  <span className="truncate text-[11px] max-w-[180px]">
-                    {isMusicStopped
-                      ? 'Music Stopped'
-                      : hasReelMultiSegments
-                      ? activeReelSegmentLabel || formatMultiSongSummary(reelSegments, currentReel.song)
-                      : currentReel.song?.title || currentReel.audioTitle}
-                  </span>
-                  <span className="text-[10px] text-zinc-300 font-semibold tabular-nums">
-                    •{' '}
-                    {hasReelMultiSegments
-                      ? `${reelSegments.length} songs (${formatMusicTime(totalSec)})`
-                      : currentReel.song
-                      ? formatAttachedSongLabel(normalizeAttachedSongPayload(currentReel.song, currentReel.durationSec))
-                      : formatMusicTime(totalSec)}
-                  </span>
+                  <div className={`w-6 h-6 rounded-full border border-white/40 overflow-hidden bg-zinc-900 flex-shrink-0 ${!isPaused && !isMusicStopped ? 'animate-[spin_6s_linear_infinite]' : ''}`}>
+                    <img
+                      src={currentReel?.song?.coverUrl || currentReel?.song?.cover || currentReel?.authorAvatar}
+                      alt=""
+                      className="w-full h-full object-cover"
+                    />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[11px] text-white font-medium truncate">
+                      {isMusicStopped
+                        ? 'Music Stopped'
+                        : hasReelMultiSegments
+                        ? activeReelSegmentLabel || formatMultiSongSummary(reelSegments, currentReel.song)
+                        : currentReel.song?.title || currentReel.audioTitle}
+                    </p>
+                    <p className="text-[10px] text-slate-400 truncate tabular-nums">
+                      {hasReelMultiSegments
+                        ? `${reelSegments.length} songs · ${formatMusicTime(totalSec)}`
+                        : currentReel.song
+                        ? formatAttachedSongLabel(normalizeAttachedSongPayload(currentReel.song, currentReel.durationSec))
+                        : formatMusicTime(totalSec)}
+                    </p>
+                  </div>
                 </div>
-                {isAudioBlocked && !isMusicStopped && (currentReel.song?.url || hasReelMultiSegments) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsMuted(false);
-                      if (audioRef.current) {
-                        audioRef.current.muted = false;
-                        audioRef.current.play().then(() => setIsAudioBlocked(false)).catch(() => {});
-                      }
-                    }}
-                    className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-amber-500 text-white cursor-pointer"
-                  >
-                    Tap for Sound
-                  </button>
-                )}
+              </div>
+
+              {/* Clean Horizontal Actions Strip (Like, Views, Share, Save, Bookmark, Gift) */}
+              <div className="grid grid-cols-6 gap-1 pt-1 border-t border-white/[0.07]">
+                <button
+                  type="button"
+                  onClick={handleLike}
+                  className={`py-1.5 px-1 rounded-lg bg-white/[0.04] hover:bg-white/10 flex items-center justify-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                    isLiked ? 'text-rose-400' : 'text-slate-200'
+                  }`}
+                >
+                  <i className="fa-solid fa-heart text-xs"></i>
+                  <span className="tabular-nums">{(currentReel?.likes || []).length}</span>
+                </button>
+
                 {isOwnReel ? (
                   <button
                     type="button"
+                    data-testid="reel-viewers-btn"
+                    aria-label="View Reel Viewers"
                     onClick={() => setShowViewersModal(true)}
-                    className="text-[11px] font-medium text-zinc-200 bg-black/50 backdrop-blur-sm px-2.5 py-1 rounded-lg border border-white/10 hover:bg-black/70 transition-colors tabular-nums cursor-pointer"
+                    className="py-1.5 px-1 rounded-lg bg-white/[0.04] hover:bg-white/10 text-slate-200 flex items-center justify-center gap-1.5 text-[11px] font-medium transition-colors cursor-pointer"
+                    title="See who watched and how many times"
                   >
-                    <i className="fa-solid fa-eye text-[10px] mr-1"></i>
-                    {currentViewers.length} {currentViewers.length === 1 ? 'viewer' : 'viewers'} ({totalViewsCount} views)
+                    <i className="fa-solid fa-eye text-xs text-purple-300"></i>
+                    <span className="tabular-nums">{totalViewsCount}</span>
                   </button>
                 ) : (
-                  <span className="text-[11px] font-medium text-zinc-200 bg-black/50 backdrop-blur-sm px-2.5 py-1 rounded-lg border border-white/10 tabular-nums">
-                    <i className="fa-solid fa-eye text-[10px] mr-1"></i>
-                    {totalViewsCount} views
-                  </span>
+                  <div
+                    data-testid="reel-views-count"
+                    className="py-1.5 px-1 rounded-lg bg-white/[0.03] text-slate-300 flex items-center justify-center gap-1.5 text-[11px] font-medium"
+                    title="Total views"
+                  >
+                    <i className="fa-solid fa-eye text-xs"></i>
+                    <span className="tabular-nums">{totalViewsCount}</span>
+                  </div>
                 )}
+
+                <button
+                  type="button"
+                  onClick={handleShareReel}
+                  className="py-1.5 px-1 rounded-lg bg-white/[0.04] hover:bg-white/10 text-slate-200 flex items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
+                  title="Share Reel on NOVA or Link"
+                >
+                  <i className="fa-solid fa-share-nodes text-xs text-sky-300"></i>
+                  <span className="hidden xs:inline">Share</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={requestingDownload}
+                  onClick={handleDownloadReel}
+                  className={`py-1.5 px-1 rounded-lg bg-white/[0.04] hover:bg-white/10 flex items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
+                    downloadState === 'approved'
+                      ? 'text-emerald-300'
+                      : downloadState === 'pending'
+                      ? 'text-amber-300'
+                      : 'text-slate-200'
+                  }`}
+                  title={
+                    downloadState === 'owner' || downloadState === 'approved'
+                      ? 'Download Reel'
+                      : downloadState === 'pending'
+                      ? 'Waiting for Owner Approval'
+                      : 'Request Download Permission'
+                  }
+                >
+                  <i
+                    className={`fa-solid text-xs ${
+                      requestingDownload
+                        ? 'fa-spinner fa-spin'
+                        : downloadState === 'pending'
+                        ? 'fa-clock'
+                        : 'fa-download text-emerald-300'
+                    }`}
+                  ></i>
+                  <span className="hidden xs:inline">
+                    {downloadState === 'pending'
+                      ? 'Wait'
+                      : downloadState === 'approved'
+                      ? 'Saved'
+                      : 'Save'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="reel-bookmark-btn"
+                  onClick={() => {
+                    if (!currentReel) return;
+                    const next = toggleSavedReel(currentUser.uid, currentReel.id);
+                    setSavedReelIds(next);
+                    onShowToast(next.includes(currentReel.id) ? 'Reel bookmarked!' : 'Removed from bookmarks', 'info');
+                  }}
+                  className="py-1.5 px-1 rounded-lg bg-white/[0.04] hover:bg-white/10 text-slate-200 flex items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
+                  title="Bookmark Reel"
+                >
+                  <i className={`${currentReel && savedReelIds.includes(currentReel.id) ? 'fa-solid text-amber-400' : 'fa-regular'} fa-bookmark text-xs`}></i>
+                  <span className="hidden xs:inline">
+                    {currentReel && savedReelIds.includes(currentReel.id) ? 'Saved' : 'Mark'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="reel-send-gift-btn"
+                  onClick={() => {
+                    if (!currentReel) return;
+                    const nextCount = incrementReelGift(currentReel.id);
+                    setGiftCounts((prev) => ({ ...prev, [currentReel.id]: nextCount }));
+                    setGiftBurst(true);
+                    window.setTimeout(() => setGiftBurst(false), 750);
+                    onShowToast(`Sent appreciation gift to @${currentReel.authorUsername}!`, 'success');
+                  }}
+                  className={`py-1.5 px-1 rounded-lg bg-white/[0.04] hover:bg-white/10 text-amber-300 flex items-center justify-center gap-1 text-[11px] font-medium transition-transform cursor-pointer ${giftBurst ? 'scale-110' : ''}`}
+                  title="Send Appreciation Gift"
+                >
+                  <i className="fa-solid fa-gift text-xs"></i>
+                  <span className="tabular-nums">{currentReel ? (giftCounts[currentReel.id] || 0) : 0}</span>
+                </button>
               </div>
             </div>
-          )}
-
-          {/* Reel Progress Bar (GPU scaleX driven with zero React re-render) */}
-          <div className="absolute bottom-0 left-0 right-0 h-1 bg-white/20 z-20 overflow-hidden">
-            <div
-              ref={progressBarRef}
-              className="h-full w-full bg-white origin-left will-change-transform"
-              style={{ transform: 'scaleX(0)' }}
-            />
-          </div>
-
-          {/* Reel Nav Buttons */}
-          {visibleReels.length > 1 && (
-            <>
-              <button
-                type="button"
-                aria-label="Previous Reel"
-                onClick={() => setCurrentIndex((i) => (i > 0 ? i - 1 : visibleReels.length - 1))}
-                className="absolute left-2.5 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/50 hover:bg-black/70 text-white flex items-center justify-center text-sm transition-colors cursor-pointer z-10"
-              >
-                <i className="fa-solid fa-chevron-up"></i>
-              </button>
-              <button
-                type="button"
-                aria-label="Next Reel"
-                onClick={() => setCurrentIndex((i) => (i < visibleReels.length - 1 ? i + 1 : 0))}
-                className="absolute right-2.5 top-16 w-9 h-9 rounded-full bg-black/50 hover:bg-black/70 text-white flex items-center justify-center text-sm transition-colors cursor-pointer z-10"
-              >
-                <i className="fa-solid fa-chevron-down"></i>
-              </button>
-            </>
           )}
         </div>
       )}
@@ -1332,7 +1368,6 @@ export const ReelsView: React.FC<ReelsViewProps> = ({
         onClose={() => setShareContent(null)}
         currentUser={currentUser}
         content={shareContent}
-        onOpenWhatsAppInsideNova={onOpenWhatsAppInsideNova}
         onShowToast={onShowToast}
       />
 

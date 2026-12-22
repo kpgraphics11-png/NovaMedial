@@ -99,10 +99,11 @@ export const MultiSongTimelineEditor: React.FC<MultiSongTimelineEditorProps> = (
         } catch {}
       }
 
-      const audio = new Audio(active.song.url);
+      const proxyUrl = resolveProxiedMusicUrl(active.song.url, active.song.title, active.song.artist);
+      const primaryUrl = active.song.url.startsWith('nova-ref://') ? (proxyUrl || active.song.url) : active.song.url;
+      const audio = new Audio(primaryUrl);
       audio.preload = 'auto';
-      let usedProxy = false;
-      const proxyUrl = resolveProxiedMusicUrl(active.song.url);
+      let usedProxy = primaryUrl === proxyUrl;
 
       const seekTarget = active.songSeekSec;
       const applySeek = () => {

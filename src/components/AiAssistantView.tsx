@@ -1448,8 +1448,13 @@ export const AiAssistantView: React.FC<AiAssistantViewProps> = ({ mode, currentU
                               ? 'aspect-[9/16] max-h-96 w-auto'
                               : 'aspect-square max-w-sm w-full'
                           }`}
-                          dangerouslySetInnerHTML={{ __html: msg.imageSvg }}
-                        />
+                        >
+                          <img
+                            src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(msg.imageSvg)}`}
+                            alt="NOVA AI generated artwork"
+                            className="w-full h-full object-contain"
+                          />
+                        </div>
                         <div className="flex items-center justify-end gap-2">
                           <button
                             type="button"

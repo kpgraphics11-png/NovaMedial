@@ -588,7 +588,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               Stories, Reels, Watch &amp; Private Messaging in One Fast App.
             </h1>
             <p className="text-sm text-zinc-400 max-w-md leading-relaxed">
-              Share edited photos &amp; videos with privacy masks, watch at up to 4x speed, chat across devices with WhatsApp Bridge, and search the real web inside NOVA.
+              Share edited photos &amp; videos with privacy masks, watch at up to 4x speed, chat across devices in real time, and search the real web inside NOVA.
             </p>
           </div>
 
@@ -605,11 +605,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             <div className="p-4 rounded-2xl bg-[#111115] border border-zinc-800/90 space-y-2">
               <div className="w-9 h-9 rounded-xl bg-emerald-500/12 text-emerald-400 flex items-center justify-center text-sm">
-                <i className="fa-brands fa-whatsapp"></i>
+                <i className="fa-solid fa-comments"></i>
               </div>
               <h3 className="text-sm font-semibold text-white">Encrypted Chat &amp; Calls</h3>
               <p className="text-xs text-zinc-400 leading-relaxed">
-                Voice notes, stickers, HD calls, history control &amp; WhatsApp Bridge.
+                Voice notes, stickers, HD calls &amp; full chat history controls.
               </p>
             </div>
 

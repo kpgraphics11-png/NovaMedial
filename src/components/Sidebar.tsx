@@ -31,7 +31,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { key: 'feed', label: 'Home Feed', icon: 'fa-solid fa-house' },
         { key: 'explore', label: 'Explore', icon: 'fa-solid fa-compass' },
-        { key: 'messages', label: 'Chats', icon: 'fa-brands fa-whatsapp' },
+        { key: 'messages', label: 'Chats', icon: 'fa-solid fa-comments' },
         { key: 'requests', label: 'Requests', icon: 'fa-solid fa-user-check' },
         { key: 'spaces', label: 'Spaces', icon: 'fa-solid fa-users-rectangle' }
       ]
@@ -229,7 +229,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           }`}
           title="Chats"
         >
-          <i className="fa-brands fa-whatsapp text-lg"></i>
+          <i className="fa-solid fa-comments text-lg"></i>
           <span className="text-[10px] font-medium">Chats</span>
           {unreadMessagesCount > 0 && (
             <span className="absolute top-0.5 right-3 min-w-4 h-4 px-1 rounded-full bg-[#25D366] text-zinc-950 text-[9px] font-bold tabular-nums flex items-center justify-center">

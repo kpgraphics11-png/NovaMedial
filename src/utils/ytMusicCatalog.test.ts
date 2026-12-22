@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildArtistAvatarFallbackUri,
   buildNovaRefUrl,
   formatCompactViews,
   formatVideoLengthText,
@@ -8,11 +9,13 @@ import {
   isAllowedExternalEmbedUrl,
   isEmbedOnlyVideoId,
   isLikelyHollywoodTrack,
+  isSingleMusicTrack,
   parseArchiveMovies,
   parseDailymotionVideos,
   parseDurationTextToSeconds,
   parseNovaRefId,
   parseYtMusicSearchResults,
+  sanitizeDisplaySongTitle,
   stripProviderMentions,
   upscaleYtMusicThumb
 } from './ytMusicCatalog';
@@ -219,4 +222,35 @@ test('parseArchiveMovies produces safe ia_ movie items and filters adult titles'
   assert.equal(isAllowedExternalEmbedUrl(items[0].embedUrl || ''), true);
   assert.equal(items[0].title, 'Charlie Chaplin Festival (1938)');
   assert.equal(items[0].lengthText, 'Movie');
+});
+
+test('sanitizeDisplaySongTitle cleans spam pipe suffixes and preserves song names', () => {
+  assert.equal(
+    sanitizeDisplaySongTitle('Full Song: KHAIRIYAT (BONUS TRACK) | CHHICHHORE | Sushant, Shraddha | Pritam'),
+    'KHAIRIYAT (BONUS TRACK) · CHHICHHORE'
+  );
+  assert.equal(
+    sanitizeDisplaySongTitle('Teri Mohabbat Mein | New Song 2026 | New Hindi Song | Hindi Love Song | Official Video | Song New'),
+    'Teri Mohabbat Mein'
+  );
+  assert.equal(
+    sanitizeDisplaySongTitle('The Weeknd - Save Your Tears (Official Music Video)'),
+    'The Weeknd - Save Your Tears'
+  );
+});
+
+test('isSingleMusicTrack rejects multi-hour compilation mixes and accepts genuine singles', () => {
+  assert.equal(
+    isSingleMusicTrack({ title: 'Top 20 Pop Songs 2025 Bruno Mars, Dua Lipa', artist: 'Slow Acoustic', duration: 7399 }),
+    false
+  );
+  assert.equal(
+    isSingleMusicTrack({ title: 'Spotify Playlist 2027 Best Pop Songs', artist: 'Mixes', duration: 240 }),
+    false
+  );
+  assert.equal(
+    isSingleMusicTrack({ title: 'Blinding Lights', artist: 'The Weeknd', duration: 202 }),
+    true
+  );
+  assert.ok(buildArtistAvatarFallbackUri('Shreya Ghoshal').startsWith('data:image/svg+xml'));
 });

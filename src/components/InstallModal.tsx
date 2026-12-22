@@ -13,7 +13,6 @@ interface InstallModalProps {
   onClose: () => void;
   deferredPrompt: any;
   onOpenInAppUrl?: (url: string, title?: string) => void;
-  onOpenWhatsAppInsideNova?: (phone?: string, text?: string) => void;
   onShowToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -23,7 +22,6 @@ export const InstallModal: React.FC<InstallModalProps> = ({
   onClose,
   deferredPrompt,
   onOpenInAppUrl,
-  onOpenWhatsAppInsideNova,
   onShowToast
 }) => {
   const [downloadingApk, setDownloadingApk] = useState(false);
@@ -82,9 +80,6 @@ export const InstallModal: React.FC<InstallModalProps> = ({
   const qrCodeUrl = `https://api.qrserver.com/v1/create-qr-code/?size=260x260&data=${encodeURIComponent(
     selectedPhoneUrl
   )}&margin=8`;
-  const whatsappUrl = `https://wa.me/?text=${encodeURIComponent(
-    `Open NOVA Social Universe in Chrome or Safari: ${selectedPhoneUrl}`
-  )}`;
 
   const formatMb = (bytes?: number) => {
     if (!bytes || bytes <= 0) return '';
@@ -399,21 +394,19 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     const shareText = `Open NOVA Social Universe in Chrome or Safari: ${selectedPhoneUrl}`;
-                    if (onOpenWhatsAppInsideNova) {
-                      onClose();
-                      onOpenWhatsAppInsideNova('', shareText);
-                    } else if (onOpenInAppUrl) {
-                      onClose();
-                      onOpenInAppUrl(whatsappUrl, 'WhatsApp');
-                    } else {
-                      handleCopyText(shareText, 'WhatsApp Invite');
+                    if (typeof navigator !== 'undefined' && navigator.share) {
+                      try {
+                        await navigator.share({ title: 'NOVA Social Universe', text: shareText, url: selectedPhoneUrl });
+                        return;
+                      } catch {}
                     }
+                    handleCopyText(shareText, 'NOVA Invite Link');
                   }}
                   className="py-2.5 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center justify-center gap-1 shadow-md transition-all cursor-pointer"
                 >
-                  <i className="fa-brands fa-whatsapp text-sm"></i>
+                  <i className="fa-solid fa-share-nodes text-sm"></i>
                   <span>Share</span>
                 </button>
               </div>

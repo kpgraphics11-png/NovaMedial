@@ -116,16 +116,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [loadingInspection, setLoadingInspection] = useState(false);
   const [msgFilterQuery, setMsgFilterQuery] = useState('');
 
-  // Admin-only credentials & 2-Step password visibility toggles per uid
-  const [revealedCredsUids, setRevealedCredsUids] = useState<Set<string>>(new Set());
-  const toggleRevealCreds = (uid: string) => {
-    setRevealedCredsUids((prev) => {
-      const next = new Set(prev);
-      if (next.has(uid)) next.delete(uid);
-      else next.add(uid);
-      return next;
-    });
-  };
 
   const handleInspectUser = async (targetUid: string) => {
     setLoadingInspection(true);
@@ -818,7 +808,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <tr>
                       <th className="py-3 px-4">User</th>
                       <th className="py-3 px-4">Registered Gmail</th>
-                      <th className="py-3 px-4">Credentials & 2-Step</th>
+                      <th className="py-3 px-4">Security</th>
                       <th className="py-3 px-4">Live Status</th>
                       <th className="py-3 px-4">Activity</th>
                       <th className="py-3 px-4">Joined Date</th>
@@ -828,7 +818,6 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   <tbody className="divide-y divide-gray-200 dark:divide-gray-800">
                     {filteredActiveUsers.map((u) => {
                       const isAdmin = u.role === 'admin';
-                      const isRevealed = revealedCredsUids.has(u.uid);
 
                       return (
                         <tr
@@ -863,36 +852,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           </td>
 
                           <td className="py-3.5 px-4 text-[11px]">
-                            <div className="flex items-start gap-2">
-                              <div className="space-y-1 min-w-[140px]">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-[10px] text-gray-400">Pass:</span>
-                                  <span className="font-mono text-gray-800 dark:text-gray-200 font-semibold">
-                                    {u.loginPassword
-                                      ? (isRevealed ? u.loginPassword : '••••••••')
-                                      : 'Pending next login'}
+                            <div className="space-y-1">
+                              <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-gray-500 dark:text-gray-400">
+                                <i className="fa-solid fa-lock text-purple-400 text-[9px]"></i>
+                                <span>Scrypt Protected</span>
+                              </span>
+                              <div>
+                                {u.twoStepEnabled ? (
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[10px] font-bold inline-flex items-center gap-1">
+                                    <i className="fa-solid fa-shield-halved text-[9px]"></i>
+                                    <span>2-Step On</span>
                                   </span>
-                                </div>
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-[10px] text-gray-400">2-Step:</span>
-                                  {u.twoStepEnabled ? (
-                                    <span className="font-mono text-emerald-400 font-semibold">
-                                      {isRevealed ? (u.twoStepPassword || 'Enabled') : '•••••• (On)'}
-                                    </span>
-                                  ) : (
-                                    <span className="text-[10px] text-gray-500">Skipped / Off</span>
-                                  )}
-                                </div>
+                                ) : (
+                                  <span className="text-[10px] text-gray-500">2-Step Off</span>
+                                )}
                               </div>
-                              <button
-                                type="button"
-                                aria-label={isRevealed ? `Hide credentials for ${u.username}` : `Show credentials for ${u.username}`}
-                                onClick={() => toggleRevealCreds(u.uid)}
-                                className="w-7 h-7 rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-purple-600/20 text-gray-500 dark:text-gray-300 hover:text-purple-400 flex items-center justify-center flex-shrink-0 transition-colors"
-                                title={isRevealed ? 'Hide passwords' : 'Show password & 2-step password'}
-                              >
-                                <i className={`fa-solid ${isRevealed ? 'fa-eye-slash' : 'fa-eye'} text-[11px]`}></i>
-                              </button>
                             </div>
                           </td>
 

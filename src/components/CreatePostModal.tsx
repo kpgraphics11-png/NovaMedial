@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Post, User, MusicTrack, MediaEditConfig, SongTimelineSegment } from '../types/index.ts';
 import { api } from '../services/api.ts';
 import { MusicSelectorModal } from './MusicSelectorModal.tsx';
@@ -39,6 +39,25 @@ export const CreatePostModal: React.FC<CreatePostModalProps> = ({
   const [selectedSong, setSelectedSong] = useState<MusicTrack | null>(null);
   const [songSegments, setSongSegments] = useState<SongTimelineSegment[]>([]);
   const [showMusicModal, setShowMusicModal] = useState(false);
+
+  const stagedBlobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const nextUrl = stagedMedia?.url && stagedMedia.url.startsWith('blob:') ? stagedMedia.url : null;
+    if (stagedBlobUrlRef.current && stagedBlobUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(stagedBlobUrlRef.current);
+    }
+    stagedBlobUrlRef.current = nextUrl;
+  }, [stagedMedia?.url]);
+
+  useEffect(() => {
+    return () => {
+      if (stagedBlobUrlRef.current) {
+        URL.revokeObjectURL(stagedBlobUrlRef.current);
+        stagedBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   useBackInterceptor(true, onClose);
 

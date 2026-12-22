@@ -24,6 +24,7 @@ interface EditedMediaStageProps {
   muted?: boolean;
   playsInline?: boolean;
   preload?: 'none' | 'metadata' | 'auto';
+  disableRetryButton?: boolean;
   onDoubleClick?: React.MouseEventHandler<HTMLElement>;
   onVideoDurationDetected?: (durationSec: number) => void;
   children?: React.ReactNode;
@@ -45,6 +46,7 @@ export const EditedMediaStage: React.FC<EditedMediaStageProps> = React.memo(({
   muted = false,
   playsInline = true,
   preload = 'auto',
+  disableRetryButton,
   onDoubleClick,
   onVideoDurationDetected,
   children,
@@ -99,6 +101,7 @@ export const EditedMediaStage: React.FC<EditedMediaStageProps> = React.memo(({
               muted={muted}
               playsInline={playsInline}
               preload={preload}
+              disableRetryButton={disableRetryButton ?? compact}
               fallbackLabel="Video Preview"
               onLoadedMetadata={(e) => {
                 const dur = e.currentTarget.duration;

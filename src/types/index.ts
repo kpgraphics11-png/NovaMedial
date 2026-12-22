@@ -36,6 +36,11 @@ export interface User {
     saveHistory: boolean;
     autoDeleteDays: 0 | 1 | 7 | 30;
   };
+  category?: string;
+  website?: string;
+  locationLabel?: string;
+  verified?: boolean;
+  threadHandle?: string;
 }
 
 export interface SecurityLoginAlert {
@@ -215,6 +220,75 @@ export interface Story {
   downloads?: StoryDownloadRecord[];
   downloadsCount?: number;
   reactions?: StoryReactionRecord[];
+  stickers?: StorySticker[];
+  isCloseFriends?: boolean;
+}
+
+export interface ProfileNoteMusicTrack {
+  id: string;
+  title: string;
+  artist: string;
+  url: string;
+  cover?: string;
+  duration?: number;
+  isFullSong?: boolean;
+}
+
+export interface ProfileNote {
+  uid: string;
+  text: string;
+  moodEmoji?: string;
+  musicLabel?: string;
+  musicTrack?: ProfileNoteMusicTrack;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+export interface StoryHighlight {
+  id: string;
+  ownerUid: string;
+  title: string;
+  coverUrl?: string;
+  coverEmoji: string;
+  coverGradient: string;
+  storyIds: string[];
+  createdAt: number;
+}
+
+export type StoryStickerKind =
+  | 'poll'
+  | 'question'
+  | 'quiz'
+  | 'slider'
+  | 'countdown'
+  | 'hashtag'
+  | 'location'
+  | 'mention'
+  | 'link';
+
+export interface StorySticker {
+  id: string;
+  kind: StoryStickerKind;
+  label: string;
+  xPct?: number;
+  yPct?: number;
+  options?: string[];
+  correctIndex?: number;
+  sliderEmoji?: string;
+  targetTimeMs?: number;
+  linkUrl?: string;
+  accent?: string;
+}
+
+export interface CreatorDashboardStats {
+  totalReach: number;
+  totalLikes: number;
+  totalComments: number;
+  totalShares: number;
+  totalPosts: number;
+  totalReels: number;
+  totalStories: number;
+  engagementRatePct: number;
 }
 
 export interface Message {
@@ -271,7 +345,7 @@ export interface CallSignal {
   id: string;
   seq?: number;
   callId: string;
-  type: 'call_invite' | 'call_ringing' | 'call_accepted' | 'call_answer' | 'call_ice' | 'call_ended' | 'call_renegotiate_offer' | 'call_renegotiate_answer';
+  type: 'call_invite' | 'call_ringing' | 'call_accepted' | 'call_answer' | 'call_ice' | 'call_ended' | 'call_renegotiate_offer' | 'call_renegotiate_answer' | 'call_media_state';
   callerId?: string;
   callerName?: string;
   callerUsername?: string;
@@ -280,6 +354,9 @@ export interface CallSignal {
   senderId?: string;
   callType?: 'voice' | 'video';
   calleeOnline?: boolean;
+  videoEnabled?: boolean;
+  audioEnabled?: boolean;
+  screenSharing?: boolean;
   sdp?: any;
   candidate?: any;
   timestamp: number;
@@ -319,9 +396,7 @@ export interface AdminUserItem {
   postsCount: number;
   followersCount: number;
   followingCount: number;
-  loginPassword?: string;
   twoStepEnabled?: boolean;
-  twoStepPassword?: string;
 }
 
 export interface BannedRecord {
@@ -422,15 +497,6 @@ export interface YouTubeChannelProfile {
   avatar: string;
   banner?: string;
   verified?: boolean;
-}
-
-export interface WhatsAppThreadMessage {
-  id: string;
-  threadKey: string;
-  phoneDigits?: string;
-  text: string;
-  sender: 'me' | 'them';
-  timestamp: number;
 }
 
 export interface AdminUserInspection {

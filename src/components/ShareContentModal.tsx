@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { FollowUserItem, User } from '../types/index.ts';
 import { api } from '../services/api.ts';
-import { buildShareableContentUrl, formatWhatsAppDirectUrl } from '../utils/socialLogic.ts';
+import { buildShareableContentUrl } from '../utils/socialLogic.ts';
 import { useBackInterceptor } from '../utils/backNavigation.ts';
 import { DEFAULT_HUMAN_AVATAR } from './AuthModal.tsx';
 
@@ -23,7 +23,6 @@ interface ShareContentModalProps {
   currentUser: User;
   content: ShareableContentPayload | null;
   onShared?: (recipients: User[]) => void;
-  onOpenWhatsAppInsideNova?: (phone?: string, text?: string) => void;
   onShowToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -33,7 +32,6 @@ export const ShareContentModal: React.FC<ShareContentModalProps> = ({
   currentUser,
   content,
   onShared,
-  onOpenWhatsAppInsideNova,
   onShowToast
 }) => {
   const [contacts, setContacts] = useState<FollowUserItem[]>([]);
@@ -44,9 +42,6 @@ export const ShareContentModal: React.FC<ShareContentModalProps> = ({
   const [sendingUid, setSendingUid] = useState<string | null>(null);
   const [sentUids, setSentUids] = useState<string[]>([]);
   const [customNote, setCustomNote] = useState('');
-  const [inAppWhatsAppUrl, setInAppWhatsAppUrl] = useState<string | null>(null);
-  const [waTargetPhone, setWaTargetPhone] = useState('');
-  const [waCountryCode, setWaCountryCode] = useState('91');
 
   useBackInterceptor(isOpen, onClose);
 
@@ -194,14 +189,6 @@ export const ShareContentModal: React.FC<ShareContentModalProps> = ({
     } catch {}
   };
 
-  const whatsAppShareText = `${content.caption ? content.caption + ' — ' : ''}Watch @${content.authorUsername}'s ${content.type} on NOVA: ${shareUrl}`;
-  const whatsAppShareHref = formatWhatsAppDirectUrl(
-    waTargetPhone,
-    whatsAppShareText,
-    waCountryCode,
-    'wa_me'
-  ).href;
-
   return (
     <div
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fade-in"
@@ -328,7 +315,7 @@ export const ShareContentModal: React.FC<ShareContentModalProps> = ({
           <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">
             Other Mobile Apps &amp; Share Link
           </p>
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={handleNativeShare}
@@ -336,21 +323,6 @@ export const ShareContentModal: React.FC<ShareContentModalProps> = ({
             >
               <i className="fa-solid fa-share-nodes text-[#0095F6]"></i>
               <span>Other Apps</span>
-            </button>
-            <button
-              type="button"
-              data-testid="share-whatsapp-inapp-btn"
-              onClick={() => {
-                if (!canSharePublicLink) {
-                  onShowToast('Private account links cannot be opened on external apps.', 'error');
-                  return;
-                }
-                setInAppWhatsAppUrl(whatsAppShareHref);
-              }}
-              className="py-2 px-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-xs font-semibold text-emerald-600 dark:text-emerald-400 flex items-center justify-center gap-1.5 cursor-pointer"
-            >
-              <i className="fa-brands fa-whatsapp"></i>
-              <span>WhatsApp</span>
             </button>
             <button
               type="button"
@@ -362,107 +334,6 @@ export const ShareContentModal: React.FC<ShareContentModalProps> = ({
             </button>
           </div>
         </div>
-
-        {/* Interactive In-App WhatsApp Share Composer (replaces broken iframe) */}
-        {inAppWhatsAppUrl && (
-          <div
-            data-testid="share-whatsapp-inapp-sheet"
-            className="absolute inset-0 z-20 bg-white dark:bg-[#0b141a] flex flex-col"
-          >
-            <div className="px-4 py-3 bg-[#075E54] text-white flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <button
-                  type="button"
-                  data-testid="share-whatsapp-back-btn"
-                  onClick={() => setInAppWhatsAppUrl(null)}
-                  className="w-8 h-8 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center text-xs cursor-pointer"
-                >
-                  <i className="fa-solid fa-arrow-left"></i>
-                </button>
-                <span className="text-xs font-bold truncate">Share via WhatsApp</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard?.writeText(whatsAppShareText).catch(() => {});
-                  onShowToast('Share message copied!', 'success');
-                }}
-                className="px-2.5 py-1 rounded-lg bg-[#25D366] text-zinc-950 text-[11px] font-bold cursor-pointer"
-              >
-                Copy Text
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-4 space-y-4">
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold text-zinc-700 dark:text-zinc-300 block">
-                  Recipient Mobile Number (Optional — leave blank to pick in WhatsApp)
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    aria-label="WhatsApp country code"
-                    value={waCountryCode}
-                    onChange={(e) => setWaCountryCode(e.target.value)}
-                    className="px-2 py-2 rounded-xl bg-zinc-100 dark:bg-[#1f2c34] border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-900 dark:text-white shrink-0"
-                  >
-                    <option value="91">+91</option>
-                    <option value="1">+1</option>
-                    <option value="44">+44</option>
-                    <option value="971">+971</option>
-                  </select>
-                  <input
-                    type="tel"
-                    data-testid="share-whatsapp-phone-input"
-                    value={waTargetPhone}
-                    onChange={(e) => setWaTargetPhone(e.target.value)}
-                    placeholder="e.g. 9876543210"
-                    className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-zinc-100 dark:bg-[#1f2c34] border border-zinc-200 dark:border-zinc-700 text-xs text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                  />
-                </div>
-              </div>
-              <div className="p-3.5 rounded-2xl bg-[#d9fdd3]/60 dark:bg-[#005c4b]/50 border border-emerald-500/25 space-y-1.5">
-                <p className="text-[10px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
-                  Ready-to-Send WhatsApp Message
-                </p>
-                <p className="text-xs text-zinc-800 dark:text-zinc-100 whitespace-pre-wrap break-words leading-relaxed">
-                  {whatsAppShareText}
-                </p>
-              </div>
-              <div className="grid grid-cols-1 gap-2.5">
-                <button
-                  type="button"
-                  data-testid="share-whatsapp-open-app-link"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(whatsAppShareText).catch(() => {});
-                    if (onOpenWhatsAppInsideNova) {
-                      setInAppWhatsAppUrl(null);
-                      onClose();
-                      onOpenWhatsAppInsideNova(waTargetPhone.trim(), whatsAppShareText);
-                    } else {
-                      onShowToast('Share message ready! Copied to clipboard.', 'success');
-                      setInAppWhatsAppUrl(null);
-                    }
-                  }}
-                  className="w-full py-3 px-4 rounded-xl bg-[#25D366] hover:bg-[#20bd5a] text-zinc-950 text-xs font-bold flex items-center justify-center gap-2 shadow-sm cursor-pointer"
-                >
-                  <i className="fa-brands fa-whatsapp text-base"></i>
-                  <span>Open WhatsApp Inside NOVA</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(whatsAppShareText).catch(() => {});
-                    onShowToast('Copied! Paste into any WhatsApp chat.', 'success');
-                    setInAppWhatsAppUrl(null);
-                  }}
-                  className="w-full py-2.5 px-4 rounded-xl bg-zinc-100 dark:bg-[#1f2c34] text-zinc-800 dark:text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <i className="fa-regular fa-copy"></i>
-                  <span>Copy Link &amp; Return to Share Sheet</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

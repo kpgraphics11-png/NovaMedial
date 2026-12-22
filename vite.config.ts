@@ -118,7 +118,7 @@ export default defineConfig(({ command }) => {
           ]
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 12 * 1024 * 1024,
+          maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           skipWaiting: true,
           clientsClaim: true,
@@ -185,7 +185,19 @@ export default defineConfig(({ command }) => {
       })
     ],
     build: {
-      sourcemap: false
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/')) {
+              return 'react-vendor';
+            }
+            if (id.includes('src/utils/phonkAuraCatalog') || id.includes('src/utils/musicLibrary')) {
+              return 'music-catalog';
+            }
+          }
+        }
+      }
     },
     resolve: {
       alias: {

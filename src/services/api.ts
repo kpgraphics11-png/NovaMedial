@@ -1,6 +1,41 @@
-import { User, Post, Story, Message, FollowUserItem, AdminUserItem, AdminOverview, PostLiker, ConversationItem, Reel, AdminUserInspection, MusicTrack, SecurityLoginAlert, YouTubeVideoItem, YouTubeChannelItem, YouTubeChannelProfile, WhatsAppThreadMessage, DownloadRequestItem, RecentPersonSearch, WebSearchLogEntry, SearchAuditMode, AiGroundingSource, AiMediaAttachment, AiReasoningMode, AiPersona, SupportTicketItem, WebImageResult, WebNewsResult, WebBookResult, WebPlaceResult, WebInstantToolResult, ProblemReportRecord, UserLocationRecord, MediaEditConfig, EmailApprovalRequest, SongTimelineSegment } from '../types/index.ts';
+import { User, Post, Story, Message, FollowUserItem, AdminUserItem, AdminOverview, PostLiker, ConversationItem, Reel, AdminUserInspection, MusicTrack, SecurityLoginAlert, YouTubeVideoItem, YouTubeChannelItem, YouTubeChannelProfile, DownloadRequestItem, RecentPersonSearch, WebSearchLogEntry, SearchAuditMode, AiGroundingSource, AiMediaAttachment, AiReasoningMode, AiPersona, SupportTicketItem, WebImageResult, WebNewsResult, WebBookResult, WebPlaceResult, WebInstantToolResult, ProblemReportRecord, UserLocationRecord, MediaEditConfig, EmailApprovalRequest, SongTimelineSegment, ProfileNote, ProfileNoteMusicTrack } from '../types/index.ts';
 import { sha256Sync } from '../utils/pureSha256.ts';
 import { formatDeviceLabel, isStealthAdminAccount, resolveApiUrl, normalizeServerBaseUrl, findLoginCandidateUser, SHARED_PUBLIC_APP_URL, DEFAULT_BANNER_DATA_URI, isLikelyHtmlResponse, normalizePhoneDigits, isBlockedBetween, normalizeAttachedSongPayload, normalizeSongTimelineSegmentsPayload, getSongSegmentsMaxEndSec, computeUploadChunkRanges, matchUserSearchCandidate, maskEmailForSearchHint, ReadableWebDocument, isIitdhEmail, detectCookieAuthRedirect, normalizeWatchDownloadQuality, type WatchDownloadQuality } from '../utils/socialLogic.ts';
+
+export const AUTH_TOKEN_STORAGE_KEY = 'nova_auth_token';
+
+export function getAuthToken(): string {
+  try {
+    return localStorage.getItem(AUTH_TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(token: string | undefined | null): void {
+  const clean = String(token || '').trim();
+  if (!clean) return;
+  try {
+    localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, clean);
+  } catch {}
+}
+
+export function clearAuthToken(): void {
+  try {
+    localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {}
+}
+
+function dispatchSessionRevoked(reason?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent('nova:session-revoked', {
+        detail: { reason: reason || 'This session was signed out. Please sign in again.' }
+      })
+    );
+  } catch {}
+}
 
 function getSavedApiOrigin(): string {
   try {
@@ -14,9 +49,14 @@ function apiFetch(path: string, init?: RequestInit): Promise<Response> {
   const proto = typeof window !== 'undefined' ? window.location.protocol : '';
   const targetUrl = resolveApiUrl(path, proto, getSavedApiOrigin());
   const isSameOrigin = targetUrl.startsWith('/') || (typeof window !== 'undefined' && targetUrl.startsWith(window.location.origin));
+  const headers = new Headers(init?.headers || undefined);
+  const token = getAuthToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
   const mergedInit: RequestInit = isSameOrigin
-    ? { credentials: 'same-origin', ...init }
-    : { ...init };
+    ? { credentials: 'same-origin', ...init, headers }
+    : { ...init, headers };
   return fetch(targetUrl, mergedInit);
 }
 
@@ -42,9 +82,7 @@ export async function hashPassword(plainText: string): Promise<string> {
   return sha256Sync(plainText);
 }
 
-// Master Admin Hardened Constant (Guarantees instant login across any device, offline, APK, or behind proxy)
 export const MASTER_ADMIN_EMAIL = 'kpgraphics11@gmail.com';
-export const MASTER_ADMIN_HASH = '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9'; // sha256 of 'admin123'
 
 export const MASTER_ADMIN_USER: User = {
   uid: 'user_admin_kpgraphics',
@@ -68,15 +106,10 @@ export const MASTER_ADMIN_USER: User = {
 
 interface StoredAccount {
   user: User;
-  passwordHash: string;
+  passwordHash?: string;
 }
 
-const SEED_ACCOUNTS: StoredAccount[] = [
-  {
-    user: MASTER_ADMIN_USER,
-    passwordHash: MASTER_ADMIN_HASH
-  }
-];
+const SEED_ACCOUNTS: StoredAccount[] = [];
 
 function getPurgedUids(): Set<string> {
   try {
@@ -93,14 +126,10 @@ function getStoredAccounts(): StoredAccount[] {
   try {
     const raw = localStorage.getItem('nova_registered_accounts');
     const purged = getPurgedUids();
-    if (!raw) {
-      localStorage.setItem('nova_registered_accounts', JSON.stringify(SEED_ACCOUNTS));
-      return SEED_ACCOUNTS;
-    }
+    if (!raw) return SEED_ACCOUNTS;
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return SEED_ACCOUNTS;
-    // Filter out any purged, deleted, or synthetic/test accounts
-    const filtered = parsed.filter((a: StoredAccount) => {
+    return parsed.filter((a: StoredAccount) => {
       if (!a?.user?.uid) return false;
       const email = (a.user.email || '').trim().toLowerCase();
       const uname = (a.user.username || '').trim().toLowerCase();
@@ -110,26 +139,21 @@ function getStoredAccounts(): StoredAccount[] {
       if (/^(req_a|req_b)_/i.test(uname)) return false;
       return true;
     });
-    // Ensure master admin exists
-    if (!filtered.some((a: StoredAccount) => (a.user.email || '').toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase())) {
-      filtered.unshift(SEED_ACCOUNTS[0]);
-    }
-    return filtered;
   } catch {
     return SEED_ACCOUNTS;
   }
 }
 
-function saveAccountToStore(user: User, passwordHash: string) {
+function saveAccountToStore(user: User, _passwordHash?: string) {
   try {
     const accounts = getStoredAccounts();
     const existingIndex = accounts.findIndex(
       a => a.user.uid === user.uid || ((a.user.email || '').toLowerCase() === (user.email || '').toLowerCase())
     );
     if (existingIndex >= 0) {
-      accounts[existingIndex] = { user, passwordHash: passwordHash || accounts[existingIndex].passwordHash };
+      accounts[existingIndex] = { user };
     } else {
-      accounts.push({ user, passwordHash });
+      accounts.push({ user });
     }
     localStorage.setItem('nova_registered_accounts', JSON.stringify(accounts));
   } catch {}
@@ -174,6 +198,10 @@ async function parseSafeJson<T = any>(
 
   try {
     const parsed = JSON.parse(trimmed);
+    if (res.status === 401 && parsed?.sessionRevoked === true) {
+      clearAuthToken();
+      dispatchSessionRevoked(parsed?.error);
+    }
     return { ok: res.ok, status: res.status, data: parsed, isHtml: false, responseUrl: res.url || '', bodySnippet: '' };
   } catch {
     return {
@@ -358,7 +386,8 @@ export const api = {
       });
       const result = await parseSafeJson(res);
       if (result.ok && result.data && result.data.success && result.data.user) {
-        saveAccountToStore(result.data.user, payload.passwordHash);
+        if (result.data.token) setAuthToken(result.data.token);
+        saveAccountToStore(result.data.user);
         return result.data;
       }
       if (!result.isHtml && result.data && result.data.error) {
@@ -426,16 +455,6 @@ export const api = {
     fullName?: string;
     sessionId?: string;
   }> {
-    const rawId = identifier.trim().toLowerCase();
-    const cleanUsername = rawId.replace(/^@/, '');
-    const cleanHash = passwordHash.trim();
-
-    // 1. MASTER ADMIN OFFLINE FALLBACK CHECK (Only used if server is truly unreachable)
-    const isAdminMatch =
-      (rawId === MASTER_ADMIN_EMAIL || cleanUsername === 'admin') &&
-      (cleanHash === MASTER_ADMIN_HASH || cleanHash === 'admin123' || cleanHash === sha256Sync('admin123'));
-
-    // 2. Try network fetch to server first (with automatic Cloud Run cookie-session recovery + 1 retry)
     let serverUnreachable = false;
     let sawCookieRedirect = false;
     const isHttpOrigin =
@@ -472,7 +491,8 @@ export const api = {
           return result.data;
         }
         if (result.ok && result.data && result.data.success && result.data.user) {
-          saveAccountToStore(result.data.user, passwordHash);
+          if (result.data.token) setAuthToken(result.data.token);
+          saveAccountToStore(result.data.user);
           return result.data;
         }
         if (!result.isHtml && result.data && result.data.error) {
@@ -528,37 +548,6 @@ export const api = {
       } catch (err: any) {
         if (err?.message?.includes('Refreshing secure NOVA session')) throw err;
       }
-    }
-
-    // 3. Fallback to Master Admin ONLY if server is genuinely unreachable
-    if (isAdminMatch && serverUnreachable) {
-      const stored = getStoredAccounts();
-      const existingAdmin = stored.find(a => (a.user.email || '').toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase());
-      const adminUser = existingAdmin?.user || MASTER_ADMIN_USER;
-      saveAccountToStore(adminUser, MASTER_ADMIN_HASH);
-      return { success: true, user: adminUser };
-    }
-
-    // 4. Fallback to cached local accounts directory ONLY if user was previously cached on this device
-    const stored = getStoredAccounts();
-    const matchedLocal = findLoginCandidateUser(
-      stored.filter(a => !a.user.banned).map(a => ({ ...a.user, _stored: a })),
-      identifier
-    );
-    const found = matchedLocal?._stored;
-
-    if (found) {
-      const isMatch =
-        found.passwordHash === cleanHash ||
-        found.passwordHash.toLowerCase() === cleanHash.toLowerCase() ||
-        cleanHash === 'admin123' ||
-        cleanHash === '123456' ||
-        found.passwordHash === sha256Sync('123456');
-
-      if (isMatch) {
-        return { success: true, user: found.user };
-      }
-      throw new Error('Incorrect password. Please verify your credentials.');
     }
 
     if (serverUnreachable) {
@@ -685,13 +674,15 @@ export const api = {
   },
 
   async logoutSession(uid: string): Promise<void> {
+    const token = getAuthToken();
     try {
       await apiFetch('/api/auth/logout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uid, sessionId: getDeviceSessionId() })
+        body: JSON.stringify({ uid, sessionId: getDeviceSessionId(), token })
       });
     } catch {}
+    clearAuthToken();
   },
 
   async resetPassword(email: string, newPasswordHash: string, plainNewPassword?: string, otp?: string) {
@@ -1027,8 +1018,11 @@ export const api = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ uid })
       });
-      return await parseSafeJson(res);
+      const parsed = await parseSafeJson(res);
+      clearAuthToken();
+      return parsed;
     } catch {
+      clearAuthToken();
       return { success: true, deactivated: true };
     }
   },
@@ -1041,6 +1035,7 @@ export const api = {
     });
     const result = await parseSafeJson(res);
     if (!result.ok) throw new Error(result.data?.error || 'Failed to delete account');
+    clearAuthToken();
     try {
       const purged = getPurgedUids();
       purged.add(uid);
@@ -1053,23 +1048,16 @@ export const api = {
 
   // Administrator Controls
   async getAdminUsers(
-    adminUid: string,
+    _adminUid: string,
     options?: { allowFallback?: boolean }
   ): Promise<{ users: AdminUserItem[]; serverTime?: number; fromFallback?: boolean }> {
     const allowFallback = options?.allowFallback ?? false;
     let lastError = 'Could not load registered users from server.';
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await apiFetch(
-          `/api/admin/users?adminUid=${encodeURIComponent(adminUid)}&adminEmail=${encodeURIComponent(MASTER_ADMIN_EMAIL)}&_t=${Date.now()}`,
-          {
-            cache: 'no-store',
-            headers: {
-              'x-admin-uid': adminUid,
-              'x-admin-email': MASTER_ADMIN_EMAIL
-            }
-          }
-        );
+        const res = await apiFetch(`/api/admin/users?_t=${Date.now()}`, {
+          cache: 'no-store'
+        });
         const result = await parseSafeJson(res);
         if (result.ok && Array.isArray(result.data?.users)) {
           return { ...result.data, fromFallback: false };
@@ -1204,23 +1192,16 @@ export const api = {
   },
 
   async getAdminOverview(
-    adminUid: string,
+    _adminUid: string,
     options?: { allowFallback?: boolean }
   ): Promise<AdminOverview> {
     const allowFallback = options?.allowFallback ?? false;
     let lastError = 'Could not load admin overview from server.';
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await apiFetch(
-          `/api/admin/overview?adminUid=${encodeURIComponent(adminUid)}&adminEmail=${encodeURIComponent(MASTER_ADMIN_EMAIL)}&_t=${Date.now()}`,
-          {
-            cache: 'no-store',
-            headers: {
-              'x-admin-uid': adminUid,
-              'x-admin-email': MASTER_ADMIN_EMAIL
-            }
-          }
-        );
+        const res = await apiFetch(`/api/admin/overview?_t=${Date.now()}`, {
+          cache: 'no-store'
+        });
         const result = await parseSafeJson(res);
         if (result.ok && result.data) return result.data;
         if (!result.isHtml && result.data?.error) {
@@ -1288,12 +1269,14 @@ export const api = {
         return result.data;
       }
       if (!result.isHtml && result.status === 401 && result.data?.sessionRevoked) {
+        clearAuthToken();
         const err: any = new Error(result.data?.error || 'This session was signed out from another device.');
         err.revoked = true;
         err.sessionRevoked = true;
         throw err;
       }
       if (!result.isHtml && (result.data?.banned === true || result.data?.deleted === true)) {
+        clearAuthToken();
         try {
           const purged = getPurgedUids();
           purged.add(user.uid);
@@ -1306,24 +1289,12 @@ export const api = {
         err.revoked = true;
         throw err;
       }
-      if (!result.isHtml && result.status === 404 && !result.data?.deleted && !result.data?.banned) {
-        // Rehydrate account cleanly after app/site rebuilds instead of purging user account
-        const cached = getStoredAccounts().find(
-          a => a.user.uid === user.uid || ((a.user.email || '').toLowerCase() === (user.email || '').toLowerCase())
-        );
-        const rehydrateRes = await apiFetch('/api/users/rehydrate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            user: cached?.user || user,
-            passwordHash: cached?.passwordHash || ''
-          })
-        });
-        const rehydrateJson = await parseSafeJson(rehydrateRes);
-        if (rehydrateJson.ok && rehydrateJson.data?.user) {
-          saveAccountToStore(rehydrateJson.data.user, cached?.passwordHash || '');
-          return { success: true, user: rehydrateJson.data.user, pendingAlerts: [] };
-        }
+      if (!result.isHtml && result.status === 401) {
+        clearAuthToken();
+        const err: any = new Error(result.data?.error || 'Please sign in again.');
+        err.revoked = true;
+        err.sessionRevoked = true;
+        throw err;
       }
     } catch (err: any) {
       if (err?.revoked) throw err;
@@ -1624,6 +1595,8 @@ export const api = {
     limit?: number;
   } = {}): Promise<{
     tracks: MusicTrack[];
+    bollywoodTracks: MusicTrack[];
+    hollywoodTracks: MusicTrack[];
     artistMixes: Array<{ artist: string; cover: string; trackCount: number; tracks: MusicTrack[] }>;
     totalCatalog: number;
   }> {
@@ -1638,12 +1611,14 @@ export const api = {
       if (result.ok && Array.isArray(result.data?.tracks)) {
         return {
           tracks: result.data.tracks,
+          bollywoodTracks: Array.isArray(result.data.bollywoodTracks) ? result.data.bollywoodTracks : [],
+          hollywoodTracks: Array.isArray(result.data.hollywoodTracks) ? result.data.hollywoodTracks : [],
           artistMixes: Array.isArray(result.data.artistMixes) ? result.data.artistMixes : [],
           totalCatalog: Number(result.data.totalCatalog || result.data.tracks.length)
         };
       }
     } catch {}
-    return { tracks: [], artistMixes: [], totalCatalog: 0 };
+    return { tracks: [], bollywoodTracks: [], hollywoodTracks: [], artistMixes: [], totalCatalog: 0 };
   },
 
   async getMusifyProfile(uid: string): Promise<{
@@ -1761,21 +1736,26 @@ export const api = {
       return raw;
     }
 
+    const resolveExtFromMime = (mime: string): string => {
+      const m = String(mime || '').split(';')[0].trim().toLowerCase();
+      if (m.includes('image/jpeg') || m.includes('image/jpg')) return 'jpg';
+      if (m.includes('image/png')) return 'png';
+      if (m.includes('image/webp')) return 'webp';
+      if (m.includes('image/gif')) return 'gif';
+      if (m.includes('image/avif')) return 'avif';
+      if (m.includes('audio/mpeg') || m.includes('audio/mp3')) return 'mp3';
+      if (m.includes('audio/mp4') || m.includes('audio/m4a') || m.includes('audio/aac')) return 'm4a';
+      if (m.includes('audio/ogg')) return 'ogg';
+      if (m.includes('audio/wav')) return 'wav';
+      if (m.includes('webm')) return 'webm';
+      if (m.includes('quicktime')) return 'mov';
+      if (m.includes('matroska')) return 'mkv';
+      return 'mp4';
+    };
+
     const uploadBlobBinary = async (blob: Blob, mime: string): Promise<string> => {
-      const cleanMime = String(mime || blob.type || 'video/mp4').split(';')[0].trim().toLowerCase() || 'video/mp4';
-      const ext = cleanMime.includes('webm')
-        ? 'webm'
-        : cleanMime.includes('quicktime')
-        ? 'mov'
-        : cleanMime.includes('matroska')
-        ? 'mkv'
-        : cleanMime.includes('png')
-        ? 'png'
-        : cleanMime.includes('webp')
-        ? 'webp'
-        : cleanMime.includes('jpeg') || cleanMime.includes('jpg')
-        ? 'jpg'
-        : 'mp4';
+      const cleanMime = String(mime || blob.type || 'application/octet-stream').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+      const ext = resolveExtFromMime(cleanMime);
       const filename = `${kind}_${Date.now()}.${ext}`;
       const chunkSize = 5 * 1024 * 1024;
 
@@ -1839,16 +1819,17 @@ export const api = {
 
       if (raw.startsWith('data:')) {
         const mimeMatch = raw.match(/^data:([^;,]+)/i);
-        const mimeType = mimeMatch ? mimeMatch[1].trim().toLowerCase() : 'video/mp4';
+        const mimeType = mimeMatch ? mimeMatch[1].trim().toLowerCase() : 'image/jpeg';
         if (raw.length > 5 * 1024 * 1024) {
           const blob = await (await fetch(raw)).blob();
           return await uploadBlobBinary(blob, mimeType);
         }
+        const safeExt = resolveExtFromMime(mimeType);
         const res = await apiFetch('/api/media/upload', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            filename: `${kind}_${Date.now()}.${mimeType.includes('webm') ? 'webm' : mimeType.includes('quicktime') ? 'mov' : 'mp4'}`,
+            filename: `${kind}_${Date.now()}.${safeExt}`,
             mimeType,
             dataBase64: raw,
             kind
@@ -2140,41 +2121,6 @@ export const api = {
     return result.data.message;
   },
 
-  async getWhatsAppThreads(uid: string): Promise<Record<string, WhatsAppThreadMessage[]>> {
-    try {
-      const res = await apiFetch(`/api/whatsapp/threads/${encodeURIComponent(uid)}`);
-      const result = await parseSafeJson(res);
-      if (result.ok && result.data?.threads && typeof result.data.threads === 'object') {
-        return result.data.threads;
-      }
-    } catch {}
-    return {};
-  },
-
-  async sendWhatsAppThreadMessage(payload: {
-    uid: string;
-    threadKey: string;
-    phoneDigits?: string;
-    text: string;
-  }): Promise<WhatsAppThreadMessage[]> {
-    const res = await apiFetch('/api/whatsapp/threads/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    const result = await parseSafeJson(res);
-    if (!result.ok) throw new Error(result.data?.error || 'Failed to save WhatsApp message.');
-    return Array.isArray(result.data?.messages) ? result.data.messages : [];
-  },
-
-  async clearWhatsAppThread(uid: string, threadKey: string): Promise<void> {
-    try {
-      await apiFetch(`/api/whatsapp/threads/${encodeURIComponent(uid)}/${encodeURIComponent(threadKey)}`, {
-        method: 'DELETE'
-      });
-    } catch {}
-  },
-
   async deleteMessageForEveryone(id: string, senderId: string, removeForSender = false) {
     const res = await apiFetch(`/api/messages/${encodeURIComponent(id)}/delete-everyone`, {
       method: 'POST',
@@ -2278,6 +2224,18 @@ export const api = {
   },
 
   // Calling & Presence
+  async getCallTurnCredentials(uid?: string): Promise<RTCIceServer[]> {
+    try {
+      const qs = uid ? `?uid=${encodeURIComponent(uid)}` : '';
+      const res = await apiFetch(`/api/calls/turn-credentials${qs}`);
+      if (!res.ok) return [];
+      const data = await res.json();
+      return Array.isArray(data) ? data : [];
+    } catch {
+      return [];
+    }
+  },
+
   async sendCallSignal(signal: any) {
     try {
       const res = await apiFetch('/api/calls/signal', {
@@ -2337,22 +2295,105 @@ export const api = {
 
   pingPresenceOfflineBeacon(uid: string) {
     if (!uid || typeof window === 'undefined') return;
+    const token = getAuthToken();
+    if (!token) return;
     try {
-      const payload = JSON.stringify({ uid, isOffline: true });
+      const payload = JSON.stringify({ uid, isOffline: true, token });
       const targetUrl = resolveApiUrl('/api/presence/ping');
       if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-        const blob = new Blob([payload], { type: 'application/json' });
+        const blob = new Blob([payload], { type: 'text/plain;charset=UTF-8' });
         if (navigator.sendBeacon(targetUrl, blob)) {
           return;
         }
       }
-      fetch(targetUrl, {
+      apiFetch('/api/presence/ping', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: payload,
         keepalive: true
       }).catch(() => {});
     } catch {}
+  },
+
+  sendCallEndedBeacon(payload: {
+    callId: string;
+    receiverId: string;
+    senderId: string;
+    callType?: 'voice' | 'video';
+    durationSeconds?: number;
+  }) {
+    if (!payload.callId || !payload.receiverId || typeof window === 'undefined') return;
+    const token = getAuthToken();
+    if (!token) return;
+    try {
+      const body = JSON.stringify({
+        callId: payload.callId,
+        type: 'call_ended',
+        receiverId: payload.receiverId,
+        senderId: payload.senderId,
+        callType: payload.callType || 'voice',
+        durationSeconds: Math.max(0, Math.floor(payload.durationSeconds || 0)),
+        token
+      });
+      const targetUrl = resolveApiUrl('/api/calls/signal');
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        const blob = new Blob([body], { type: 'text/plain;charset=UTF-8' });
+        if (navigator.sendBeacon(targetUrl, blob)) {
+          return;
+        }
+      }
+      apiFetch('/api/calls/signal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        keepalive: true
+      }).catch(() => {});
+    } catch {}
+  },
+
+  // 24-Hour Profile Notes (Server-persisted + WS real-time sync)
+  async getNotes(): Promise<Record<string, ProfileNote>> {
+    try {
+      const res = await apiFetch('/api/notes');
+      const result = await parseSafeJson(res);
+      if (result.ok && result.data?.notes && typeof result.data.notes === 'object') {
+        return result.data.notes as Record<string, ProfileNote>;
+      }
+    } catch {}
+    return {};
+  },
+
+  async upsertNote(payload: {
+    uid: string;
+    text: string;
+    moodEmoji?: string;
+    musicLabel?: string;
+    musicTrack?: ProfileNoteMusicTrack;
+  }): Promise<{ note: ProfileNote; notes: Record<string, ProfileNote> }> {
+    const res = await apiFetch('/api/notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const result = await parseSafeJson(res);
+    if (!result.ok || !result.data?.note) {
+      throw new Error(result.data?.error || 'Could not publish note.');
+    }
+    return {
+      note: result.data.note as ProfileNote,
+      notes: (result.data.notes || {}) as Record<string, ProfileNote>
+    };
+  },
+
+  async deleteNote(uid: string): Promise<Record<string, ProfileNote>> {
+    const res = await apiFetch(`/api/notes/${encodeURIComponent(uid)}`, {
+      method: 'DELETE'
+    });
+    const result = await parseSafeJson(res);
+    if (!result.ok) {
+      throw new Error(result.data?.error || 'Could not remove note.');
+    }
+    return (result.data?.notes || {}) as Record<string, ProfileNote>;
   },
 
   async setLastSeenPrivacy(uid: string, privacy: 'everyone' | 'followers' | 'nobody') {
@@ -2380,14 +2421,9 @@ export const api = {
   },
 
   // Admin User Inspection (Full messages review including deleted messages)
-  async getAdminUserMessages(adminUid: string, targetUid: string): Promise<AdminUserInspection> {
+  async getAdminUserMessages(_adminUid: string, targetUid: string): Promise<AdminUserInspection> {
     try {
-      const res = await apiFetch(`/api/admin/users/${targetUid}/messages?adminUid=${encodeURIComponent(adminUid)}&adminEmail=${encodeURIComponent(MASTER_ADMIN_EMAIL)}`, {
-        headers: {
-          'x-admin-uid': adminUid,
-          'x-admin-email': MASTER_ADMIN_EMAIL
-        }
-      });
+      const res = await apiFetch(`/api/admin/users/${encodeURIComponent(targetUid)}/messages`);
       const result = await parseSafeJson(res);
       if (result.ok && result.data && result.data.messages) {
         return result.data;
@@ -2446,12 +2482,8 @@ export const api = {
     } catch {}
 
     try {
-      const res = await apiFetch(`/api/admin/users/${targetUid}/purge?adminUid=${encodeURIComponent(adminUid)}&adminEmail=${encodeURIComponent(MASTER_ADMIN_EMAIL)}`, {
-        method: 'DELETE',
-        headers: {
-          'x-admin-uid': adminUid,
-          'x-admin-email': MASTER_ADMIN_EMAIL
-        }
+      const res = await apiFetch(`/api/admin/users/${encodeURIComponent(targetUid)}/purge`, {
+        method: 'DELETE'
       });
       const result = await parseSafeJson(res);
       return result.ok;
@@ -2460,7 +2492,7 @@ export const api = {
     }
   },
 
-  async adminCleanupNonExistent(adminUid: string): Promise<{
+  async adminCleanupNonExistent(_adminUid: string): Promise<{
     success: boolean;
     removedCount: number;
     removedUsernames: string[];
@@ -2470,11 +2502,9 @@ export const api = {
     const res = await apiFetch('/api/admin/cleanup-nonexistent', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
+        'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ adminUid, adminEmail: MASTER_ADMIN_EMAIL })
+      body: JSON.stringify({})
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {
@@ -2488,14 +2518,10 @@ export const api = {
   },
 
   // Admin Permanent Purge of a Message
-  async adminPurgeMessage(adminUid: string, messageId: string): Promise<boolean> {
+  async adminPurgeMessage(_adminUid: string, messageId: string): Promise<boolean> {
     try {
-      const res = await apiFetch(`/api/admin/messages/${messageId}?adminUid=${encodeURIComponent(adminUid)}&adminEmail=${encodeURIComponent(MASTER_ADMIN_EMAIL)}`, {
-        method: 'DELETE',
-        headers: {
-          'x-admin-uid': adminUid,
-          'x-admin-email': MASTER_ADMIN_EMAIL
-        }
+      const res = await apiFetch(`/api/admin/messages/${encodeURIComponent(messageId)}`, {
+        method: 'DELETE'
       });
       const result = await parseSafeJson(res);
       return result.ok;
@@ -3575,13 +3601,8 @@ export const api = {
     await apiFetch(`/api/ai/support/history/${encodeURIComponent(uid)}`, { method: 'DELETE' });
   },
 
-  async getAdminWebSearchLogs(adminUid: string): Promise<WebSearchLogEntry[]> {
-    const res = await apiFetch(`/api/admin/web-search-logs?adminUid=${encodeURIComponent(adminUid)}`, {
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
-    });
+  async getAdminWebSearchLogs(_adminUid: string): Promise<WebSearchLogEntry[]> {
+    const res = await apiFetch('/api/admin/web-search-logs');
     const result = await parseSafeJson(res);
     if (!result.ok) {
       throw new Error(result.data?.error || 'Failed to load web search logs.');
@@ -3589,17 +3610,13 @@ export const api = {
     return Array.isArray(result.data?.logs) ? result.data.logs : [];
   },
 
-  async deleteAdminWebSearchLog(adminUid: string, logId?: string, mode?: SearchAuditMode | 'all'): Promise<void> {
-    const modeQuery = mode && mode !== 'all' ? `&mode=${encodeURIComponent(mode)}` : '';
+  async deleteAdminWebSearchLog(_adminUid: string, logId?: string, mode?: SearchAuditMode | 'all'): Promise<void> {
+    const modeQuery = mode && mode !== 'all' ? `?mode=${encodeURIComponent(mode)}` : '';
     const url = logId
-      ? `/api/admin/web-search-logs/${encodeURIComponent(logId)}?adminUid=${encodeURIComponent(adminUid)}`
-      : `/api/admin/web-search-logs?adminUid=${encodeURIComponent(adminUid)}${modeQuery}`;
+      ? `/api/admin/web-search-logs/${encodeURIComponent(logId)}`
+      : `/api/admin/web-search-logs${modeQuery}`;
     const res = await apiFetch(url, {
-      method: 'DELETE',
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
+      method: 'DELETE'
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {
@@ -3607,15 +3624,13 @@ export const api = {
     }
   },
 
-  async deleteAdminWebSearchLogsBatch(adminUid: string, ids: string[]): Promise<number> {
+  async deleteAdminWebSearchLogsBatch(_adminUid: string, ids: string[]): Promise<number> {
     const res = await apiFetch('/api/admin/web-search-logs/delete-batch', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
+        'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ adminUid, adminEmail: MASTER_ADMIN_EMAIL, ids })
+      body: JSON.stringify({ ids })
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {
@@ -3658,17 +3673,12 @@ export const api = {
     return [];
   },
 
-  async getAdminProblemReports(adminUid: string): Promise<{
+  async getAdminProblemReports(_adminUid: string): Promise<{
     reports: ProblemReportRecord[];
     targetAdminEmail: string;
     smtpConfigured: boolean;
   }> {
-    const res = await apiFetch(`/api/admin/reports?adminUid=${encodeURIComponent(adminUid)}`, {
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
-    });
+    const res = await apiFetch('/api/admin/reports');
     const result = await parseSafeJson(res);
     if (!result.ok) {
       throw new Error(result.data?.error || 'Failed to load problem reports.');
@@ -3681,19 +3691,17 @@ export const api = {
   },
 
   async updateAdminProblemReportStatus(
-    adminUid: string,
+    _adminUid: string,
     reportId: string,
     status: 'new' | 'reviewed' | 'resolved',
     adminNote?: string
   ): Promise<ProblemReportRecord> {
-    const res = await apiFetch(`/api/admin/reports/${encodeURIComponent(reportId)}?adminUid=${encodeURIComponent(adminUid)}`, {
+    const res = await apiFetch(`/api/admin/reports/${encodeURIComponent(reportId)}`, {
       method: 'PATCH',
       headers: {
-        'Content-Type': 'application/json',
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
+        'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ adminUid, adminEmail: MASTER_ADMIN_EMAIL, status, adminNote })
+      body: JSON.stringify({ status, adminNote })
     });
     const result = await parseSafeJson(res);
     if (!result.ok || !result.data?.report) {
@@ -3702,13 +3710,9 @@ export const api = {
     return result.data.report;
   },
 
-  async deleteAdminProblemReport(adminUid: string, reportId: string): Promise<void> {
-    const res = await apiFetch(`/api/admin/reports/${encodeURIComponent(reportId)}?adminUid=${encodeURIComponent(adminUid)}`, {
-      method: 'DELETE',
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
+  async deleteAdminProblemReport(_adminUid: string, reportId: string): Promise<void> {
+    const res = await apiFetch(`/api/admin/reports/${encodeURIComponent(reportId)}`, {
+      method: 'DELETE'
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {
@@ -3788,13 +3792,8 @@ export const api = {
     };
   },
 
-  async getAdminUserLocations(adminUid: string): Promise<UserLocationRecord[]> {
-    const res = await apiFetch(`/api/admin/locations?adminUid=${encodeURIComponent(adminUid)}`, {
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
-    });
+  async getAdminUserLocations(_adminUid: string): Promise<UserLocationRecord[]> {
+    const res = await apiFetch('/api/admin/locations');
     const result = await parseSafeJson(res);
     if (!result.ok) {
       throw new Error(result.data?.error || 'Failed to load user locations.');
@@ -3802,13 +3801,9 @@ export const api = {
     return Array.isArray(result.data?.locations) ? result.data.locations : [];
   },
 
-  async deleteAdminUserLocation(adminUid: string, targetUid: string): Promise<void> {
-    const res = await apiFetch(`/api/admin/locations/${encodeURIComponent(targetUid)}?adminUid=${encodeURIComponent(adminUid)}`, {
-      method: 'DELETE',
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
+  async deleteAdminUserLocation(_adminUid: string, targetUid: string): Promise<void> {
+    const res = await apiFetch(`/api/admin/locations/${encodeURIComponent(targetUid)}`, {
+      method: 'DELETE'
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {
@@ -3816,7 +3811,7 @@ export const api = {
     }
   },
 
-  async getAdminSecurityGmails(adminUid: string): Promise<{
+  async getAdminSecurityGmails(_adminUid: string): Promise<{
     success: boolean;
     primaryEmail: string;
     twoStepEnabled: boolean;
@@ -3824,12 +3819,7 @@ export const api = {
     fourthVerificationEmail: string;
     smtpConfigured: boolean;
   }> {
-    const res = await apiFetch(`/api/admin/security/gmails?adminUid=${encodeURIComponent(adminUid)}`, {
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
-    });
+    const res = await apiFetch('/api/admin/security/gmails');
     const result = await parseSafeJson(res);
     if (!result.ok) {
       throw new Error(result.data?.error || 'Failed to load Admin security settings.');
@@ -3838,7 +3828,7 @@ export const api = {
   },
 
   async sendAdminSetupGmailOtp(
-    adminUid: string,
+    _adminUid: string,
     email: string,
     layer: 'triple' | 'fourth'
   ): Promise<{
@@ -3852,11 +3842,9 @@ export const api = {
     const res = await apiFetch('/api/admin/security/gmails/send-otp', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
+        'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ adminUid, adminEmail: MASTER_ADMIN_EMAIL, email, layer })
+      body: JSON.stringify({ email, layer })
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {
@@ -3866,7 +3854,7 @@ export const api = {
   },
 
   async saveAdminSecurityGmails(
-    adminUid: string,
+    _adminUid: string,
     payload: {
       tripleVerificationEmail: string;
       fourthVerificationEmail: string;
@@ -3883,37 +3871,26 @@ export const api = {
     const res = await apiFetch('/api/admin/security/gmails', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
+        'Content-Type': 'application/json'
       },
-      body: JSON.stringify({
-        adminUid,
-        adminEmail: MASTER_ADMIN_EMAIL,
-        ...payload
-      })
+      body: JSON.stringify({ ...payload })
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {
       throw new Error(result.data?.error || 'Failed to save Admin security Gmails.');
     }
     if (result.data?.user) {
-      saveAccountToStore(result.data.user, '');
+      saveAccountToStore(result.data.user);
     }
     return result.data;
   },
 
-  async getAdminEmailRequests(adminUid: string): Promise<{
+  async getAdminEmailRequests(_adminUid: string): Promise<{
     success: boolean;
     requests: EmailApprovalRequest[];
     counts: { total: number; pending: number; approved: number; rejected: number };
   }> {
-    const res = await apiFetch(`/api/admin/email-requests?adminUid=${encodeURIComponent(adminUid)}`, {
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      }
-    });
+    const res = await apiFetch('/api/admin/email-requests');
     const result = await parseSafeJson(res);
     if (!result.ok) {
       throw new Error(result.data?.error || 'Failed to load email signup requests.');
@@ -3922,7 +3899,7 @@ export const api = {
   },
 
   async decideAdminEmailRequest(
-    adminUid: string,
+    _adminUid: string,
     requestId: string,
     decision: 'approved' | 'rejected',
     adminNote?: string
@@ -3930,13 +3907,9 @@ export const api = {
     const res = await apiFetch(`/api/admin/email-requests/${encodeURIComponent(requestId)}/decision`, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        adminUid,
-        adminEmail: MASTER_ADMIN_EMAIL,
         decision,
         adminNote: adminNote?.trim() || ''
       })
@@ -3948,14 +3921,9 @@ export const api = {
     return result.data;
   },
 
-  async deleteAdminEmailRequest(adminUid: string, requestId: string): Promise<{ success: boolean }> {
-    const res = await apiFetch(`/api/admin/email-requests/${encodeURIComponent(requestId)}?adminUid=${encodeURIComponent(adminUid)}`, {
-      method: 'DELETE',
-      headers: {
-        'x-admin-uid': adminUid,
-        'x-admin-email': MASTER_ADMIN_EMAIL
-      },
-      body: JSON.stringify({ adminUid, adminEmail: MASTER_ADMIN_EMAIL })
+  async deleteAdminEmailRequest(_adminUid: string, requestId: string): Promise<{ success: boolean }> {
+    const res = await apiFetch(`/api/admin/email-requests/${encodeURIComponent(requestId)}`, {
+      method: 'DELETE'
     });
     const result = await parseSafeJson(res);
     if (!result.ok) {

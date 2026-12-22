@@ -8,6 +8,14 @@ function readDeviceSessionId(): string {
   }
 }
 
+function readAuthToken(): string {
+  try {
+    return localStorage.getItem('nova_auth_token') || '';
+  } catch {
+    return '';
+  }
+}
+
 type RealtimeEventHandler = (event: any) => void;
 
 class RealtimeClient {
@@ -21,6 +29,7 @@ class RealtimeClient {
 
   connect(uid: string) {
     if (!uid || typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+    if (!readAuthToken()) return;
     if (this.uid === uid && this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -34,20 +43,22 @@ class RealtimeClient {
 
   private getWsUrl(uid: string): string {
     const sessParam = encodeURIComponent(readDeviceSessionId());
+    const tokenParam = encodeURIComponent(readAuthToken());
     if (window.location.protocol === 'file:') {
       const server = normalizeServerBaseUrl(
         localStorage.getItem('nova_api_server_url'),
         SHARED_PUBLIC_APP_URL
       );
       const wsBase = server.replace(/^http/, 'ws').replace(/\/+$/, '');
-      return `${wsBase}/ws?uid=${encodeURIComponent(uid)}&sessionId=${sessParam}`;
+      return `${wsBase}/ws?uid=${encodeURIComponent(uid)}&sessionId=${sessParam}&token=${tokenParam}`;
     }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws?uid=${encodeURIComponent(uid)}&sessionId=${sessParam}`;
+    return `${proto}//${window.location.host}/ws?uid=${encodeURIComponent(uid)}&sessionId=${sessParam}&token=${tokenParam}`;
   }
 
   private openSocket() {
     if (this.closedManually || !this.uid) return;
+    if (!readAuthToken()) return;
     const currentUid = this.uid;
 
     try {
@@ -77,13 +88,28 @@ class RealtimeClient {
         } catch {}
       };
 
-      ws.onclose = () => {
+      ws.onclose = (evt) => {
         if (this.pingTimer) {
           clearInterval(this.pingTimer);
           this.pingTimer = null;
         }
         this.ws = null;
-        if (!this.closedManually && this.uid === currentUid) {
+        if (evt.code === 4001) {
+          this.closedManually = true;
+          this.uid = null;
+          try {
+            localStorage.removeItem('nova_auth_token');
+          } catch {}
+          try {
+            window.dispatchEvent(
+              new CustomEvent('nova:session-revoked', {
+                detail: { reason: evt.reason || 'Your session was revoked. Please sign in again.' }
+              })
+            );
+          } catch {}
+          return;
+        }
+        if (!this.closedManually && this.uid === currentUid && readAuthToken()) {
           const delay = this.backoffMs;
           this.backoffMs = Math.min(8000, this.backoffMs * 2);
           this.reconnectTimer = setTimeout(() => this.openSocket(), delay);

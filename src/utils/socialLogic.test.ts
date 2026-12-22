@@ -2874,7 +2874,8 @@ test('detectImageBufferExtension validates JPEG, PNG, and WEBP magic bytes and r
 });
 import {
   shouldPlayOutgoingRingtone,
-  classifyMediaPermissionError
+  classifyMediaPermissionError,
+  diagnoseCallMediaFailure
 } from './socialLogic.ts';
 
 test('shouldPlayOutgoingRingtone strictly blocks ringing once call is answered, incoming, or ended', () => {
@@ -3844,4 +3845,34 @@ test('NOVA Musify seek cursor clamping/stepping, one-time onboarding persistence
   assert.equal(isSpamKaraokeArtist('Covered Up'), true);
   assert.equal(isSpamKaraokeArtist('The Weeknd'), false);
   assert.equal(isSpamKaraokeArtist('Arijit Singh'), false);
+});
+
+test('diagnoseCallMediaFailure differentiates hardware missing, busy, iframe restriction, and insecure context', () => {
+  const noCam = diagnoseCallMediaFailure({
+    err: { name: 'NotFoundError', message: 'Requested device not found' },
+    callType: 'video',
+    isSecureContext: true,
+    hasMicHardware: true,
+    hasCamHardware: false
+  });
+  assert.equal(noCam.canTryVoiceOnly, true);
+  assert.equal(noCam.shouldShowUnlockSteps, false);
+  assert.match(noCam.headline, /Camera Not Found/i);
+
+  const iframeBlocked = diagnoseCallMediaFailure({
+    err: { name: 'NotAllowedError', message: 'Permission denied' },
+    callType: 'video',
+    isSecureContext: true,
+    isInIframe: true
+  });
+  assert.equal(iframeBlocked.shouldShowOpenTab, true);
+  assert.equal(iframeBlocked.shouldShowUnlockSteps, true);
+
+  const busy = diagnoseCallMediaFailure({
+    err: { name: 'NotReadableError', message: 'Could not start video source' },
+    callType: 'video',
+    isSecureContext: true
+  });
+  assert.match(busy.headline, /Busy/i);
+  assert.equal(busy.canTryVoiceOnly, true);
 });

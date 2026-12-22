@@ -34,6 +34,12 @@ import {
 } from '../utils/musifyOffline.ts';
 import { formatOfflineFileSize } from '../utils/watchOffline.ts';
 import { applyStudioAudioEnhancement, resumeSharedBoostAudioContext } from '../utils/webAudioBoost.ts';
+import {
+  buildArtistAvatarFallbackUri,
+  isSingleMusicTrack,
+  sanitizeDisplaySongTitle,
+  stripProviderMentions
+} from '../utils/ytMusicCatalog.ts';
 
 interface MusifyArtistItem {
   name: string;
@@ -60,17 +66,76 @@ interface NovaMusifyViewProps {
 type MusifySection = 'discover' | 'search' | 'library' | 'artists';
 type MusifyLibrarySubTab = 'downloaded' | 'liked' | 'playlists' | 'following';
 type MusifyPlayerPanelTab = 'controls' | 'equalizer' | 'queue';
+type MixCategoryFilter = 'all' | 'bollywood' | 'hollywood';
 
-const MUSIFY_GENRES = [
-  { id: 'all', label: 'For You' },
-  { id: 'bollywood', label: 'Bollywood' },
-  { id: 'haryanvi', label: 'Haryanvi' },
-  { id: 'punjabi', label: 'Punjabi' },
-  { id: 'hollywood', label: 'Hollywood' },
-  { id: 'south', label: 'Tollywood' },
-  { id: 'indie', label: 'Indie' },
-  { id: 'phonk', label: 'Phonk' },
-  { id: 'sufi', label: 'Sufi' }
+const MUSIFY_MOODS = [
+  { id: 'all', label: 'For You', genre: 'all', icon: 'fa-sparkles' },
+  { id: 'workout', label: 'Workout', genre: 'phonk', icon: 'fa-bolt' },
+  { id: 'latenight', label: 'Late Night', genre: 'indie', icon: 'fa-moon' },
+  { id: 'lofi', label: 'Lo-Fi & Chill', genre: 'indie', icon: 'fa-mug-hot' },
+  { id: 'punjabi', label: 'Punjabi Hits', genre: 'punjabi', icon: 'fa-fire' },
+  { id: 'bollywood', label: 'Bollywood', genre: 'bollywood', icon: 'fa-film' },
+  { id: 'hollywood', label: 'Hollywood', genre: 'hollywood', icon: 'fa-globe' },
+  { id: 'retro', label: '90s Retro', genre: 'retro', icon: 'fa-record-vinyl' },
+  { id: 'phonk', label: 'Phonk & Bass', genre: 'phonk', icon: 'fa-wave-square' }
+];
+
+const CURATED_FAVORITE_ARTISTS_SEED = [
+  'Arijit Singh',
+  'The Weeknd',
+  'Shreya Ghoshal',
+  'A.R. Rahman',
+  'Pritam',
+  'Diljit Dosanjh',
+  'Taylor Swift',
+  'Ed Sheeran'
+];
+
+const STUDIO_SESSIONS = [
+  {
+    id: 'midnight-acoustic',
+    title: 'Midnight Acoustic',
+    subtitle: 'Warm vocal clarity · Studio Flat EQ',
+    badge: 'Studio EQ',
+    gradient: 'from-emerald-950/90 via-[#101820] to-[#0b0e14]',
+    accent: 'text-emerald-400',
+    eqPreset: 'vocal' as MusifyEqPresetId,
+    speed: 1.0,
+    boost: 100
+  },
+  {
+    id: 'slowed-reverb',
+    title: 'Slowed + Space',
+    subtitle: '0.85x Atmospheric · Deep Low End',
+    badge: '0.85x Slowed',
+    gradient: 'from-indigo-950/90 via-[#111322] to-[#0b0d14]',
+    accent: 'text-indigo-400',
+    eqPreset: 'bass' as MusifyEqPresetId,
+    speed: 0.85,
+    boost: 120
+  },
+  {
+    id: 'club-boost',
+    title: 'Club 200% Boost',
+    subtitle: '+10 dB Loudness · Punchy Sub-Bass',
+    badge: '200% Loud',
+    gradient: 'from-rose-950/90 via-[#1b1016] to-[#0b0d14]',
+    accent: 'text-rose-400',
+    eqPreset: 'bass' as MusifyEqPresetId,
+    speed: 1.0,
+    boost: 180
+  },
+  {
+    id: 'clean-hifi',
+    title: 'Pure Hi-Fi Flow',
+    subtitle: 'Crisp Treble & Acoustic Balance',
+    badge: 'Hi-Fi Studio',
+    gradient: 'from-amber-950/85 via-[#18140f] to-[#0b0d14]',
+    accent: 'text-amber-400',
+    eqPreset: 'treble' as MusifyEqPresetId,
+    speed: 1.0,
+    boost: 115
+  }
 ];
 
 function formatDurationSec(sec?: number): string {
@@ -78,6 +143,31 @@ function formatDurationSec(sec?: number): string {
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function cleanTrackDisplay(t: MusicTrack): MusicTrack {
+  return {
+    ...t,
+    title: sanitizeDisplaySongTitle(t.title),
+    artist: stripProviderMentions(t.artist || '') || 'Artist',
+    cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
+  };
+}
+
+function sanitizeTrackList(list: MusicTrack[] | undefined | null): MusicTrack[] {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set<string>();
+  const out: MusicTrack[] = [];
+  for (const item of list) {
+    if (!item?.id || !isSingleMusicTrack(item)) continue;
+    const cleaned = cleanTrackDisplay(item);
+    const key = `${cleaned.title.toLowerCase()}__${cleaned.artist.toLowerCase()}`;
+    if (seen.has(item.id) || seen.has(key)) continue;
+    seen.add(item.id);
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
 }
 
 export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
@@ -141,7 +231,15 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
   const [section, setSection] = useState<MusifySection>(() => (!isOnline ? 'library' : 'discover'));
   const [libraryTab, setLibraryTab] = useState<MusifyLibrarySubTab>('downloaded');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
+  const [activeMoodId, setActiveMoodId] = useState<string>('all');
+  const [mixFilter, setMixFilter] = useState<MixCategoryFilter>('all');
+  const [headerSearchDraft, setHeaderSearchDraft] = useState<string>('');
+  const [ownsUploadRights, setOwnsUploadRights] = useState<boolean>(true);
+  const importAudioInputRef = useRef<HTMLInputElement | null>(null);
+
   const [feedTracks, setFeedTracks] = useState<MusicTrack[]>([]);
+  const [bollywoodTracks, setBollywoodTracks] = useState<MusicTrack[]>([]);
+  const [hollywoodTracks, setHollywoodTracks] = useState<MusicTrack[]>([]);
   const [artistMixes, setArtistMixes] = useState<
     Array<{ artist: string; cover: string; trackCount: number; tracks: MusicTrack[] }>
   >([]);
@@ -394,7 +492,7 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
     };
   }, [isOnline, artistSearchQuery, artistFilterGenre]);
 
-  // Load Personalized Artist-Driven Feed
+  // Load Personalized Artist-Driven Feed + Dedicated Bollywood & Hollywood Full Songs
   const loadPersonalizedFeed = async (artistsList = favoriteArtists, genre = selectedGenre) => {
     if (!isOnline) {
       setFeedLoading(false);
@@ -409,8 +507,28 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
         genre,
         limit: 72
       });
-      setFeedTracks(res.tracks || []);
-      setArtistMixes(res.artistMixes || []);
+      const cleanFeed = sanitizeTrackList(res.tracks);
+      let cleanBolly = sanitizeTrackList(res.bollywoodTracks);
+      let cleanHolly = sanitizeTrackList(res.hollywoodTracks);
+
+      if (cleanBolly.length < 8) {
+        const bCat = await api.getMusicCatalog({ genre: 'bollywood', limit: 24 }).catch(() => ({ tracks: [] as MusicTrack[] }));
+        cleanBolly = sanitizeTrackList([...cleanBolly, ...(bCat.tracks || [])]).slice(0, 20);
+      }
+      if (cleanHolly.length < 8) {
+        const hCat = await api.getMusicCatalog({ genre: 'hollywood', limit: 24 }).catch(() => ({ tracks: [] as MusicTrack[] }));
+        cleanHolly = sanitizeTrackList([...cleanHolly, ...(hCat.tracks || [])]).slice(0, 20);
+      }
+
+      setFeedTracks(cleanFeed);
+      setBollywoodTracks(cleanBolly);
+      setHollywoodTracks(cleanHolly);
+      setArtistMixes(
+        (res.artistMixes || []).map((mix) => ({
+          ...mix,
+          tracks: sanitizeTrackList(mix.tracks)
+        }))
+      );
       if (res.totalCatalog > 0) setTotalCatalogCount(res.totalCatalog);
     } finally {
       setFeedLoading(false);
@@ -431,11 +549,12 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
         offset: nextOffset,
         limit: 60
       });
-      if (res.tracks.length > 0) {
+      const cleanExtra = sanitizeTrackList(res.tracks);
+      if (cleanExtra.length > 0) {
         setCatalogOffset(nextOffset);
         setFeedTracks((prev) => {
           const existing = new Set(prev.map((t) => t.id));
-          const extra = res.tracks.filter((t: MusicTrack) => !existing.has(t.id));
+          const extra = cleanExtra.filter((t: MusicTrack) => !existing.has(t.id));
           return [...prev, ...rankMusifyTracksByArtists(extra, favoriteArtists, likedTracks.map((l) => l.id))];
         });
       }
@@ -461,9 +580,10 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
       try {
         const res = await api.searchMusic(q, 1);
         if (active) {
-          const ranked = rankMusifyTracksByArtists(res, favoriteArtists, likedTracks.map((t) => t.id));
+          const cleaned = sanitizeTrackList(res);
+          const ranked = rankMusifyTracksByArtists(cleaned, favoriteArtists, likedTracks.map((t) => t.id));
           setSearchResults(ranked);
-          setHasMoreSearch(res.length >= 18);
+          setHasMoreSearch(res.length >= 15);
         }
       } finally {
         if (active) setSearching(false);
@@ -482,11 +602,12 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
     try {
       const nextPage = searchPage + 1;
       const more = await api.searchMusic(q, nextPage);
-      if (more.length > 0) {
+      const cleanMore = sanitizeTrackList(more);
+      if (cleanMore.length > 0) {
         setSearchPage(nextPage);
         setSearchResults((prev) => {
           const existing = new Set(prev.map((t) => t.id));
-          const fresh = more.filter((t) => !existing.has(t.id));
+          const fresh = cleanMore.filter((t) => !existing.has(t.id));
           return [...prev, ...rankMusifyTracksByArtists(fresh, favoriteArtists, likedTracks.map((l) => l.id))];
         });
         setHasMoreSearch(more.length >= 12);
@@ -876,16 +997,85 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
       ]);
       const seen = new Set<string>();
       const combined: MusicTrack[] = [];
-      for (const t of [...catRes.tracks, ...liveRes]) {
-        if (!t?.id || seen.has(t.id)) continue;
-        seen.add(t.id);
-        combined.push(t);
+      for (const rawTrack of [...catRes.tracks, ...liveRes]) {
+        if (!rawTrack?.id || !isSingleMusicTrack(rawTrack) || seen.has(rawTrack.id)) continue;
+        seen.add(rawTrack.id);
+        combined.push(cleanTrackDisplay(rawTrack));
       }
       setSpotlightTracks(combined);
     } finally {
       setSpotlightLoading(false);
     }
   };
+
+  const handleImportLocalAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!ownsUploadRights) {
+      onShowToast?.('Please confirm you hold rights to the uploaded audio.', 'info');
+      return;
+    }
+    const cleanTitle = file.name.replace(/\.[^/.]+$/, '').trim() || 'Imported Track';
+    const objUrl = URL.createObjectURL(file);
+    const localTrack: MusicTrack = {
+      id: `imported_${Date.now().toString(36)}`,
+      title: cleanTitle,
+      artist: currentUser?.fullName || 'Local Import',
+      genre: 'custom',
+      cover: buildArtistAvatarFallbackUri(cleanTitle),
+      url: objUrl,
+      duration: 180,
+      totalDuration: 180,
+      isFullSong: true,
+      snippetStart: 0,
+      snippetEnd: 180
+    };
+    try {
+      const uploaded = await api.uploadAudio(file);
+      if (uploaded?.url) localTrack.url = uploaded.url;
+    } catch {}
+    playTrackInFlow(localTrack, [localTrack, ...feedTracks.slice(0, 20)]);
+    onShowToast?.(`Playing imported track "${cleanTitle}"`, 'success');
+  };
+
+  const featuredArtistsDisplay = useMemo(() => {
+    const byLower = new Map<string, MusifyArtistItem>();
+    for (const a of artistsDirectory) {
+      if (a?.name) byLower.set(a.name.toLowerCase(), a);
+    }
+    const pool = favoriteArtists.length > 0 ? favoriteArtists : CURATED_FAVORITE_ARTISTS_SEED;
+    const seen = new Set<string>();
+    const result: Array<{ name: string; cover: string; trackCount: number }> = [];
+    for (const name of pool) {
+      const low = name.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      const dirMatch = byLower.get(low);
+      const mixMatch = artistMixes.find((m) => m.artist.toLowerCase() === low);
+      const trackMatch = [...feedTracks, ...bollywoodTracks, ...hollywoodTracks].find((t) =>
+        t.artist.toLowerCase().includes(low)
+      );
+      const realCover = mixMatch?.cover || dirMatch?.cover || trackMatch?.cover || '';
+      result.push({
+        name,
+        cover: realCover && !realCover.startsWith('data:') ? realCover : buildArtistAvatarFallbackUri(name),
+        trackCount: mixMatch?.trackCount || dirMatch?.trackCount || 25
+      });
+    }
+    for (const extra of artistsDirectory) {
+      if (result.length >= 10) break;
+      const low = extra.name.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      result.push({
+        name: extra.name,
+        cover: extra.cover && !extra.cover.startsWith('data:') ? extra.cover : buildArtistAvatarFallbackUri(extra.name),
+        trackCount: extra.trackCount
+      });
+    }
+    return result.slice(0, 10);
+  }, [favoriteArtists, artistsDirectory, artistMixes, feedTracks, bollywoodTracks, hollywoodTracks]);
 
   const handleCreatePlaylist = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1359,27 +1549,138 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
       />
 
       {/* NOVA Musify Studio Header & Clean Navigation Bar */}
-      <div className="bg-white dark:bg-[#121318] rounded-2xl border border-zinc-200 dark:border-zinc-800/90 p-3.5 sm:p-4 space-y-3">
+      <div className="bg-[#0B0D12] text-white rounded-3xl border border-white/10 p-4 sm:p-5 space-y-4 shadow-xl">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center text-base shrink-0">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-emerald-500 to-teal-400 text-black flex items-center justify-center text-lg shadow-lg shadow-emerald-500/25 shrink-0">
               <i className="fa-solid fa-headphones"></i>
             </div>
             <div className="min-w-0">
-              <h2 className="font-display font-bold text-base sm:text-lg text-zinc-950 dark:text-white leading-tight truncate">
-                NOVA Musify
+              <h2 className="font-display font-extrabold text-lg sm:text-xl text-white leading-tight truncate">
+                Nova Musify
               </h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
-                <span>10,00,000+ Bollywood &amp; Hollywood songs</span>
-                <span aria-hidden="true"> &middot; </span>
-                <span>{totalCatalogCount.toLocaleString()} instant</span>
-                <span aria-hidden="true"> &middot; </span>
-                <span>{offlineTracks.length} offline</span>
+              <p className="text-[11px] sm:text-xs text-zinc-400 truncate">
+                Full song streaming &middot; Offline library &amp; playlists &middot; 200% Boost &amp; 5-Band EQ
               </p>
             </div>
           </div>
 
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!headerSearchDraft.trim()) {
+                setSpotlightArtist(null);
+                setSection('search');
+                return;
+              }
+              setSearchQuery(headerSearchDraft.trim());
+              setSpotlightArtist(null);
+              setSection('search');
+            }}
+            className="flex items-center gap-2 flex-1 min-w-[240px] max-w-md justify-end"
+          >
+            <div className="relative flex-1 min-w-0">
+              <i className="fa-solid fa-magnifying-glass absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400 text-xs"></i>
+              <input
+                type="text"
+                value={headerSearchDraft}
+                onChange={(e) => setHeaderSearchDraft(e.target.value)}
+                placeholder="Search any song..."
+                aria-label="Quick search songs"
+                className="w-full min-h-[40px] pl-9 pr-3 py-1.5 rounded-2xl bg-white/[0.06] border border-white/10 text-xs text-white placeholder-zinc-400 focus:outline-none focus:border-emerald-500"
+              />
+            </div>
+            <button
+              type="submit"
+              className="min-h-[40px] px-4 py-1.5 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              Search
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (currentTrack) {
+                  setShowFullPlayer(true);
+                  setPlayerPanelTab('equalizer');
+                } else if (feedTracks.length > 0) {
+                  playTrackInFlow(feedTracks[0], feedTracks);
+                  setShowFullPlayer(true);
+                  setPlayerPanelTab('equalizer');
+                } else {
+                  onShowToast?.('Play any song to open the 5-Band Studio Equalizer', 'info');
+                }
+              }}
+              aria-label="Open equalizer and 200% volume boost"
+              title={`Studio Equalizer · ${volumePercent}% Volume`}
+              className={`min-w-[40px] min-h-[40px] px-2.5 rounded-2xl border flex items-center justify-center gap-1 text-xs font-bold shrink-0 cursor-pointer transition-colors ${
+                volumePercent > 100
+                  ? 'bg-amber-500/15 border-amber-400/40 text-amber-300'
+                  : 'bg-white/[0.06] border-white/10 text-zinc-200 hover:bg-white/[0.12]'
+              }`}
+            >
+              <i className="fa-solid fa-sliders text-xs"></i>
+              <span className="hidden xl:inline tabular-nums">{volumePercent}%</span>
+            </button>
+          </form>
+        </div>
+
+        {/* Navigation Row + Import MP3/WAV + Pick Artists */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1 border-t border-white/10">
+          <div className="w-full sm:w-auto flex flex-wrap sm:flex-nowrap items-center gap-1 p-1 rounded-xl bg-white/[0.05]">
+            {[
+              { id: 'discover', label: 'Discover', icon: 'fa-compass' },
+              { id: 'search', label: 'Search', icon: 'fa-magnifying-glass' },
+              { id: 'library', label: `Library (${offlineTracks.length})`, icon: 'fa-compact-disc' },
+              { id: 'artists', label: 'Artists', icon: 'fa-microphone-lines' }
+            ].map((tab) => {
+              const active = section === tab.id && !spotlightArtist;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-testid={`musify-tab-${tab.id}`}
+                  onClick={() => {
+                    setSpotlightArtist(null);
+                    setSection(tab.id as MusifySection);
+                  }}
+                  className={`min-h-[36px] px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-white text-black shadow-sm'
+                      : 'text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  <i className={`fa-solid ${tab.icon} text-[11px]`}></i>
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
           <div className="flex items-center gap-2 flex-wrap">
+            <label className="hidden md:flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={ownsUploadRights}
+                onChange={(e) => setOwnsUploadRights(e.target.checked)}
+                className="rounded border-white/20 accent-rose-500"
+              />
+              <span>I own rights</span>
+            </label>
+            <input
+              ref={importAudioInputRef}
+              type="file"
+              accept="audio/*"
+              onChange={handleImportLocalAudio}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => importAudioInputRef.current?.click()}
+              className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-zinc-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            >
+              <i className="fa-solid fa-upload text-[11px]"></i>
+              <span>Import MP3/WAV</span>
+            </button>
             <button
               type="button"
               data-testid="musify-pick-artists-btn"
@@ -1387,88 +1688,42 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                 setArtistDraftSelection(favoriteArtists);
                 setShowArtistOnboarding(true);
               }}
-              className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
             >
-              <i className="fa-solid fa-user-check text-xs"></i>
+              <i className="fa-solid fa-user-check text-[11px]"></i>
               <span>Pick Artists</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setShowFullPlayer(true);
-                setPlayerPanelTab('controls');
-              }}
-              className={`min-h-[40px] px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                volumePercent > 100
-                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/35'
-                  : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-white hover:bg-zinc-200 dark:hover:bg-zinc-700'
-              }`}
-            >
-              <i className="fa-solid fa-volume-high text-xs"></i>
-              <span className="tabular-nums">{volumePercent}% Audio</span>
-            </button>
           </div>
-        </div>
-
-        {/* Section Segmented Navigation */}
-        <div className="flex items-center gap-1.5 p-1 rounded-xl bg-zinc-100 dark:bg-[#191B22] overflow-x-auto no-scrollbar">
-          {[
-            { id: 'discover', label: 'Discover', icon: 'fa-compass' },
-            { id: 'search', label: 'Search', icon: 'fa-magnifying-glass' },
-            { id: 'library', label: `My Library (${offlineTracks.length})`, icon: 'fa-compact-disc' },
-            { id: 'artists', label: 'Artists', icon: 'fa-microphone-lines' }
-          ].map((tab) => {
-            const active = section === tab.id && !spotlightArtist;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                data-testid={`musify-tab-${tab.id}`}
-                onClick={() => {
-                  setSpotlightArtist(null);
-                  setSection(tab.id as MusifySection);
-                }}
-                className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  active
-                    ? 'bg-white dark:bg-zinc-900 text-zinc-950 dark:text-white shadow-sm'
-                    : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-950 dark:hover:text-white'
-                }`}
-              >
-                <i className={`fa-solid ${tab.icon} text-[11px]`}></i>
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
         </div>
       </div>
 
       {/* Active Artist Spotlight Subview */}
       {spotlightArtist && (
         <div className="space-y-4">
-          <div className="bg-white dark:bg-[#121318] rounded-2xl border border-zinc-200 dark:border-zinc-800/90 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+          <div className="bg-[#0E1117] text-white rounded-3xl border border-white/10 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
             <div className="flex items-center gap-3.5 min-w-0">
               <button
                 type="button"
                 onClick={() => setSpotlightArtist(null)}
                 aria-label="Back from artist"
-                className="w-10 h-10 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-900 dark:text-white flex items-center justify-center cursor-pointer shrink-0"
+                className="w-10 h-10 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer shrink-0"
               >
                 <i className="fa-solid fa-arrow-left text-xs"></i>
               </button>
               <img
-                src={spotlightTracks[0]?.cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                src={spotlightTracks[0]?.cover || buildArtistAvatarFallbackUri(spotlightArtist)}
                 alt={spotlightArtist}
                 referrerPolicy="no-referrer"
                 onError={(e) => {
-                  e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                  e.currentTarget.src = buildArtistAvatarFallbackUri(spotlightArtist);
                 }}
-                className="w-14 h-14 rounded-full object-cover border border-zinc-200 dark:border-zinc-700 shrink-0"
+                className="w-14 h-14 rounded-full object-cover border border-white/15 shrink-0"
               />
               <div className="min-w-0">
-                <h3 className="font-display font-bold text-lg text-zinc-950 dark:text-white truncate">
+                <h3 className="font-display font-bold text-lg text-white truncate">
                   {spotlightArtist}
                 </h3>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                <p className="text-xs text-zinc-400">
                   {spotlightLoading ? 'Loading discography...' : `${spotlightTracks.length} songs ready to stream & download`}
                 </p>
               </div>
@@ -1479,8 +1734,8 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                 onClick={() => handleToggleFavoriteArtist(spotlightArtist)}
                 className={`min-h-[40px] px-4 py-2 rounded-xl text-xs font-semibold cursor-pointer transition-colors ${
                   favoriteArtistSet.has(spotlightArtist.toLowerCase())
-                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
-                    : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-white'
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    : 'bg-white/10 text-white'
                 }`}
               >
                 {favoriteArtistSet.has(spotlightArtist.toLowerCase()) ? 'Following' : 'Follow Artist'}
@@ -1490,7 +1745,7 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                   <button
                     type="button"
                     onClick={() => playTrackInFlow(spotlightTracks[0], spotlightTracks, false)}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <i className="fa-solid fa-play text-[11px]"></i>
                     <span>Play All</span>
@@ -1498,7 +1753,7 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                   <button
                     type="button"
                     onClick={() => playTrackInFlow(spotlightTracks[0], spotlightTracks, true)}
-                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white text-black text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
                   >
                     <i className="fa-solid fa-shuffle text-[11px]"></i>
                     <span>Shuffle</span>
@@ -1522,13 +1777,106 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
 
       {/* DISCOVER TAB */}
       {!spotlightArtist && section === 'discover' && (
-        <div className="space-y-5">
-          {/* Personalized Artist Mixes Carousel */}
-          {artistMixes.length > 0 && (
+        <div className="space-y-6">
+          {/* Mood / Vibe Selector Row */}
+          <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar">
+            {MUSIFY_MOODS.map((m) => {
+              const active = activeMoodId === m.id;
+              return (
+                <button
+                  key={m.id}
+                  type="button"
+                  data-testid={`musify-mood-${m.id}`}
+                  onClick={() => {
+                    setActiveMoodId(m.id);
+                    setSelectedGenre(m.genre);
+                  }}
+                  className={`min-h-[38px] px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-emerald-500 text-black shadow-md shadow-emerald-500/20'
+                      : 'bg-zinc-900 border border-white/10 text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                  }`}
+                >
+                  <i className={`fa-solid ${m.icon} text-[11px]`}></i>
+                  <span>{m.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Spotlight New Release Card */}
+          {feedTracks[0] && (
             <div className="space-y-2.5">
+              <h3 className="font-display font-extrabold text-base sm:text-lg text-zinc-950 dark:text-white">
+                New Release
+              </h3>
+              <div
+                data-testid="musify-new-release-card"
+                className="rounded-3xl bg-gradient-to-r from-[#131720] via-[#10131a] to-[#0b0d12] border border-white/10 p-4 sm:p-5 flex items-center justify-between gap-4 shadow-xl"
+              >
+                <div className="flex items-center gap-4 min-w-0 flex-1">
+                  <img
+                    src={feedTracks[0].cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                    alt={feedTracks[0].title}
+                    referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                    }}
+                    className="w-20 h-20 sm:w-24 sm:h-24 rounded-2xl object-cover bg-zinc-900 ring-1 ring-white/15 shrink-0 shadow-lg"
+                  />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <span className="inline-block text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+                      Nova Spotlight · {formatDurationSec(feedTracks[0].duration || 210)}
+                    </span>
+                    <h4 className="font-display font-extrabold text-base sm:text-xl text-white truncate">
+                      {feedTracks[0].title}
+                    </h4>
+                    <p className="text-xs sm:text-sm text-zinc-300 truncate">
+                      {feedTracks[0].artist}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleLikeTrack(feedTracks[0])}
+                    aria-label="Like new release"
+                    className={`w-11 h-11 rounded-full border flex items-center justify-center cursor-pointer transition-colors ${
+                      likedIdSet.has(feedTracks[0].id)
+                        ? 'bg-rose-500/20 border-rose-500/40 text-rose-400'
+                        : 'bg-white/[0.06] border-white/10 text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    <i className={`fa-${likedIdSet.has(feedTracks[0].id) ? 'solid' : 'regular'} fa-heart text-sm`}></i>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      currentTrack?.id === feedTracks[0].id
+                        ? handleTogglePlayPause()
+                        : playTrackInFlow(feedTracks[0], feedTracks)
+                    }
+                    aria-label={`Play ${feedTracks[0].title}`}
+                    className="w-12 h-12 rounded-full bg-emerald-500 hover:bg-emerald-400 text-black flex items-center justify-center shadow-lg shadow-emerald-500/30 cursor-pointer transition-transform active:scale-95"
+                  >
+                    <i
+                      className={`fa-solid ${
+                        currentTrack?.id === feedTracks[0].id && isPlaying ? 'fa-pause' : 'fa-play ml-0.5'
+                      } text-base`}
+                    ></i>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Your Favorite Artists Carousel (Rich Artwork + Vinyl SVG Fallback — Zero 2-Letter Circles) */}
+          {featuredArtistsDisplay.length > 0 && (
+            <div className="space-y-3" data-testid="musify-favorite-artists-section">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-display font-bold text-base text-zinc-950 dark:text-white">
-                  Made For Your Artists
+                <h3 className="font-display font-extrabold text-base sm:text-lg text-zinc-950 dark:text-white">
+                  Your Favorite artists
                 </h3>
                 <button
                   type="button"
@@ -1536,11 +1884,81 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                     setArtistDraftSelection(favoriteArtists);
                     setShowArtistOnboarding(true);
                   }}
-                  className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                  className="text-xs font-bold text-emerald-500 hover:text-emerald-400 cursor-pointer"
                 >
-                  Edit Artists
+                  Edit artists
                 </button>
               </div>
+              <div className="flex items-center gap-4 overflow-x-auto pb-1 no-scrollbar">
+                {featuredArtistsDisplay.map((artist) => (
+                  <button
+                    key={artist.name}
+                    type="button"
+                    onClick={() => void openArtistSpotlight(artist.name)}
+                    className="flex flex-col items-center gap-2 shrink-0 w-24 group cursor-pointer"
+                  >
+                    <div className="w-20 h-20 rounded-full p-[2px] bg-gradient-to-tr from-emerald-500/60 via-white/20 to-teal-400/60 group-hover:from-emerald-400 group-hover:to-teal-300 transition-all">
+                      <img
+                        src={artist.cover}
+                        alt={artist.name}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.src = buildArtistAvatarFallbackUri(artist.name);
+                        }}
+                        className="w-full h-full rounded-full object-cover bg-zinc-900"
+                      />
+                    </div>
+                    <span className="text-xs font-bold text-zinc-900 dark:text-zinc-100 truncate w-full text-center group-hover:text-emerald-400 transition-colors">
+                      {artist.name}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Quick Mix Bar + New Playlist CTA */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              {[
+                { id: 'all' as const, label: 'All Mixes' },
+                { id: 'bollywood' as const, label: 'Bollywood' },
+                { id: 'hollywood' as const, label: 'Hollywood' }
+              ].map((chip) => (
+                <button
+                  key={chip.id}
+                  type="button"
+                  onClick={() => setMixFilter(chip.id)}
+                  className={`min-h-[36px] px-4 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                    mixFilter === chip.id
+                      ? 'bg-white text-black'
+                      : 'bg-zinc-900 border border-white/10 text-zinc-300 hover:bg-zinc-800'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSection('library');
+                setLibraryTab('playlists');
+              }}
+              className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-zinc-900 border border-white/10 hover:border-emerald-500/40 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <i className="fa-solid fa-plus text-[10px] text-emerald-400"></i>
+              <span>New Playlist</span>
+            </button>
+          </div>
+
+          {/* Personalized Artist Mixes Carousel */}
+          {artistMixes.length > 0 && mixFilter === 'all' && (
+            <div className="space-y-2.5">
+              <h3 className="font-display font-bold text-base text-zinc-950 dark:text-white">
+                Made For Your Artists
+              </h3>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
                 {artistMixes.map((mix) => (
                   <div
@@ -1553,11 +1971,11 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                       className="flex items-center gap-2.5 text-left cursor-pointer min-w-0"
                     >
                       <img
-                        src={mix.cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                        src={mix.cover || buildArtistAvatarFallbackUri(mix.artist)}
                         alt={mix.artist}
                         referrerPolicy="no-referrer"
                         onError={(e) => {
-                          e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                          e.currentTarget.src = buildArtistAvatarFallbackUri(mix.artist);
                         }}
                         className="w-12 h-12 rounded-xl object-cover bg-zinc-900 shrink-0"
                       />
@@ -1572,8 +1990,8 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => playTrackInFlow(mix.tracks[0], mix.tracks)}
-                      className="w-full min-h-[38px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      onClick={() => mix.tracks[0] && playTrackInFlow(mix.tracks[0], mix.tracks)}
+                      className="w-full min-h-[38px] rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                     >
                       <i className="fa-solid fa-play text-[10px]"></i>
                       <span>Play Mix</span>
@@ -1584,103 +2002,204 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
             </div>
           )}
 
-          {/* Genre / Mood Filter Strip */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-0.5 no-scrollbar">
-            {MUSIFY_GENRES.map((g) => {
-              const active = selectedGenre === g.id;
-              return (
-                <button
-                  key={g.id}
-                  type="button"
-                  onClick={() => setSelectedGenre(g.id)}
-                  className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                    active
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-white dark:bg-[#14161D] border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
-                  }`}
-                >
-                  {g.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Personalized Track Feed */}
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="font-display font-bold text-base text-zinc-950 dark:text-white">
-                  {favoriteArtists.length > 0 ? 'Your Personalized Flow' : 'Trending Full Songs'}
-                </h3>
-                <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  {favoriteArtists.length > 0
-                    ? `Prioritized for ${favoriteArtists.slice(0, 3).join(', ')}${favoriteArtists.length > 3 ? ` +${favoriteArtists.length - 3} more` : ''}`
-                    : 'Pick favorite artists anytime to tune recommendations'}
-                </p>
+          {/* Picked For You (Full Songs) */}
+          {mixFilter === 'all' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-extrabold text-base sm:text-lg text-zinc-950 dark:text-white">
+                    Picked For You (Full Songs)
+                  </h3>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {favoriteArtists.length > 0
+                      ? `Tuned for ${favoriteArtists.slice(0, 3).join(', ')}`
+                      : `${totalCatalogCount.toLocaleString()}+ instant studio tracks`}
+                  </p>
+                </div>
+                {feedTracks.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => playTrackInFlow(feedTracks[0], feedTracks, true)}
+                      className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-zinc-900 border border-white/10 text-emerald-400 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <i className="fa-solid fa-shuffle text-[11px]"></i>
+                      <span>Shuffle</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="musify-play-all-flow-btn"
+                      onClick={() => playTrackInFlow(feedTracks[0], feedTracks, false)}
+                      className="min-h-[36px] px-4 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <i className="fa-solid fa-play text-[11px]"></i>
+                      <span>Play flow</span>
+                    </button>
+                  </div>
+                )}
               </div>
-              {feedTracks.length > 0 && (
-                <div className="flex items-center gap-2">
+
+              {feedLoading ? (
+                <div className="space-y-2">
+                  {Array.from({ length: 6 }).map((_, i) => (
+                    <div
+                      key={i}
+                      className="h-16 rounded-xl bg-zinc-200/70 dark:bg-zinc-800/50 animate-pulse"
+                    />
+                  ))}
+                </div>
+              ) : feedTracks.length === 0 ? (
+                <div className="p-8 rounded-2xl border border-zinc-200 dark:border-zinc-800 text-center space-y-2">
+                  <p className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
+                    No songs loaded for this filter right now.
+                  </p>
                   <button
                     type="button"
-                    data-testid="musify-play-all-flow-btn"
-                    onClick={() => playTrackInFlow(feedTracks[0], feedTracks, false)}
-                    className="min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    onClick={() => void loadPersonalizedFeed(favoriteArtists, 'all')}
+                    className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
                   >
-                    <i className="fa-solid fa-play text-[11px]"></i>
-                    <span>Play All</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => playTrackInFlow(feedTracks[0], feedTracks, true)}
-                    className="min-h-[40px] px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <i className="fa-solid fa-shuffle text-[11px]"></i>
-                    <span>Shuffle</span>
+                    Reload Feed
                   </button>
                 </div>
+              ) : (
+                <>
+                  <div className="space-y-2">
+                    {feedTracks.slice(0, 12).map((track, idx) => renderTrackRow(track, feedTracks, idx))}
+                  </div>
+                  {feedTracks.length > 12 && (
+                    <div className="pt-1 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={handleLoadMoreCatalog}
+                        disabled={loadingMore}
+                        className="min-h-[40px] px-5 py-2 rounded-xl bg-zinc-900 border border-white/10 hover:border-emerald-500/40 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {loadingMore ? 'Loading more songs...' : 'Load More Songs'}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
+          )}
 
-            {feedLoading ? (
-              <div className="space-y-2">
-                {Array.from({ length: 6 }).map((_, i) => (
-                  <div
-                    key={i}
-                    className="h-16 rounded-xl bg-zinc-200/70 dark:bg-zinc-800/50 animate-pulse"
-                  />
-                ))}
-              </div>
-            ) : feedTracks.length === 0 ? (
-              <div className="p-8 rounded-2xl border border-zinc-200 dark:border-zinc-800 text-center space-y-2">
-                <p className="text-sm font-semibold text-zinc-700 dark:text-zinc-300">
-                  No songs loaded for this filter right now.
+          {/* Nova Studio Sessions Showcase */}
+          {mixFilter === 'all' && feedTracks.length > 0 && (
+            <div className="space-y-3" data-testid="musify-studio-sessions-section">
+              <div>
+                <h3 className="font-display font-extrabold text-base sm:text-lg text-zinc-950 dark:text-white">
+                  Nova Studio Sessions (Offline + 200% Boost + 5-Band EQ)
+                </h3>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Save directly to your offline library and test 0.85x Slowed, Space Reverb &amp; 200% loudness boost.
                 </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {STUDIO_SESSIONS.map((sess, idx) => {
+                  const sessionTrack = feedTracks[(idx + 1) % feedTracks.length] || feedTracks[0];
+                  return (
+                    <div
+                      key={sess.id}
+                      className={`rounded-2xl bg-gradient-to-br ${sess.gradient} border border-white/10 p-3.5 flex flex-col justify-between gap-3 text-white`}
+                    >
+                      <div className="flex items-center gap-3">
+                        <img
+                          src={sessionTrack.cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                          alt={sessionTrack.title}
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                          }}
+                          className="w-12 h-12 rounded-xl object-cover shrink-0 ring-1 ring-white/15"
+                        />
+                        <div className="min-w-0">
+                          <span className={`text-[10px] font-bold uppercase tracking-wider ${sess.accent}`}>
+                            {sess.badge}
+                          </span>
+                          <p className="text-sm font-extrabold truncate">{sess.title}</p>
+                          <p className="text-[11px] text-zinc-300 truncate">{sessionTrack.title}</p>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-zinc-400">{sess.subtitle}</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleSelectEqPreset(sess.eqPreset);
+                          setPlaybackSpeed(sess.speed);
+                          setIsMuted(false);
+                          setVolumePercent(sess.boost);
+                          playTrackInFlow(sessionTrack, feedTracks);
+                          onShowToast?.(`Started ${sess.title} preset`, 'success');
+                        }}
+                        className="w-full min-h-[36px] rounded-xl bg-white/10 hover:bg-emerald-500 hover:text-black text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <i className="fa-solid fa-play text-[10px]"></i>
+                        <span>Launch Session</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Bollywood Full Songs Section */}
+          {(mixFilter === 'all' || mixFilter === 'bollywood') && bollywoodTracks.length > 0 && (
+            <div className="space-y-3" data-testid="musify-bollywood-section">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-extrabold text-base sm:text-lg text-zinc-950 dark:text-white">
+                    Bollywood Full Songs
+                  </h3>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Handpicked Hindi &amp; Bollywood hits ready for instant streaming
+                  </p>
+                </div>
                 <button
                   type="button"
-                  onClick={() => void loadPersonalizedFeed(favoriteArtists, 'all')}
-                  className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                  onClick={() => playTrackInFlow(bollywoodTracks[0], bollywoodTracks, false)}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
-                  Reload Feed
+                  <i className="fa-solid fa-play text-[10px]"></i>
+                  <span>Play Bollywood</span>
                 </button>
               </div>
-            ) : (
-              <>
-                <div className="space-y-2">
-                  {feedTracks.map((track, idx) => renderTrackRow(track, feedTracks, idx))}
+              <div className="space-y-2">
+                {bollywoodTracks.slice(0, mixFilter === 'bollywood' ? 24 : 8).map((track, idx) =>
+                  renderTrackRow(track, bollywoodTracks, idx)
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Hollywood Full Songs Section (Strict Single Tracks <= 15m, Zero Multi-Hour Compilation Mixes) */}
+          {(mixFilter === 'all' || mixFilter === 'hollywood') && hollywoodTracks.length > 0 && (
+            <div className="space-y-3" data-testid="musify-hollywood-section">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-extrabold text-base sm:text-lg text-zinc-950 dark:text-white">
+                    Hollywood Full Songs
+                  </h3>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Clean global &amp; English single tracks
+                  </p>
                 </div>
-                <div className="pt-2 flex justify-center">
-                  <button
-                    type="button"
-                    onClick={handleLoadMoreCatalog}
-                    disabled={loadingMore}
-                    className="min-h-[42px] px-5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-900 dark:text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-                  >
-                    {loadingMore ? 'Loading more songs...' : 'Load More Songs'}
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
+                <button
+                  type="button"
+                  onClick={() => playTrackInFlow(hollywoodTracks[0], hollywoodTracks, false)}
+                  className="min-h-[36px] px-3.5 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <i className="fa-solid fa-play text-[10px]"></i>
+                  <span>Play Hollywood</span>
+                </button>
+              </div>
+              <div className="space-y-2">
+                {hollywoodTracks.slice(0, mixFilter === 'hollywood' ? 24 : 8).map((track, idx) =>
+                  renderTrackRow(track, hollywoodTracks, idx)
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -2140,13 +2659,13 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
               className="flex-1 min-w-[200px] min-h-[42px] px-3.5 py-2 rounded-xl bg-white dark:bg-[#14161D] border border-zinc-200 dark:border-zinc-800 text-xs sm:text-sm text-zinc-950 dark:text-white placeholder-zinc-400 focus:outline-none focus:border-emerald-500"
             />
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-              {MUSIFY_GENRES.slice(0, 6).map((g) => (
+              {MUSIFY_MOODS.slice(0, 6).map((g) => (
                 <button
                   key={g.id}
                   type="button"
-                  onClick={() => setArtistFilterGenre(g.id)}
+                  onClick={() => setArtistFilterGenre(g.genre)}
                   className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
-                    artistFilterGenre === g.id
+                    artistFilterGenre === g.genre
                       ? 'bg-emerald-600 text-white'
                       : 'bg-white dark:bg-[#14161D] border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300'
                   }`}
@@ -2171,12 +2690,12 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                     className="flex flex-col items-center gap-2 cursor-pointer w-full"
                   >
                     <img
-                      src={artist.cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                      src={artist.cover || buildArtistAvatarFallbackUri(artist.name)}
                       alt={artist.name}
                       loading="lazy"
                       referrerPolicy="no-referrer"
                       onError={(e) => {
-                        e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                        e.currentTarget.src = buildArtistAvatarFallbackUri(artist.name);
                       }}
                       className="w-20 h-20 rounded-full object-cover bg-zinc-900 border border-zinc-200 dark:border-zinc-700"
                     />
@@ -2246,13 +2765,13 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                 className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-white/5 border border-white/15 text-sm text-white placeholder-zinc-400 focus:outline-none focus:border-emerald-500"
               />
               <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                {MUSIFY_GENRES.slice(0, 7).map((g) => (
+                {MUSIFY_MOODS.slice(0, 7).map((g) => (
                   <button
                     key={g.id}
                     type="button"
-                    onClick={() => setArtistFilterGenre(g.id)}
+                    onClick={() => setArtistFilterGenre(g.genre)}
                     className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
-                      artistFilterGenre === g.id ? 'bg-emerald-600 text-white' : 'bg-white/10 text-zinc-300'
+                      artistFilterGenre === g.genre ? 'bg-emerald-600 text-white' : 'bg-white/10 text-zinc-300'
                     }`}
                   >
                     {g.label}
@@ -2285,11 +2804,11 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                     }`}
                   >
                     <img
-                      src={artist.cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                      src={artist.cover || buildArtistAvatarFallbackUri(artist.name)}
                       alt={artist.name}
                       referrerPolicy="no-referrer"
                       onError={(e) => {
-                        e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                        e.currentTarget.src = buildArtistAvatarFallbackUri(artist.name);
                       }}
                       className="w-10 h-10 rounded-full object-cover shrink-0 bg-zinc-900"
                     />
@@ -2472,47 +2991,50 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
       {showFullPlayer && currentTrack && (
         <div
           data-testid="musify-full-player-modal"
-          className="fixed inset-0 z-[1120] bg-[#0B0D12]/95 backdrop-blur-xl text-white overflow-y-auto p-4 sm:p-6"
+          className="fixed inset-0 z-[1120] bg-[#060808]/98 backdrop-blur-2xl text-white overflow-y-auto p-4 sm:p-6"
         >
-          <div className="max-w-2xl mx-auto space-y-5 pb-10">
+          <div className="max-w-xl mx-auto space-y-5 pb-10">
             {/* Top Bar */}
             <div className="flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => setShowFullPlayer(false)}
                 aria-label="Minimize Now Playing"
-                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold flex items-center gap-2 cursor-pointer"
+                className="min-h-[42px] px-3.5 py-2 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold flex items-center gap-2 cursor-pointer transition-colors"
               >
                 <i className="fa-solid fa-chevron-down text-xs"></i>
-                <span>Close</span>
+                <span>Minimize</span>
               </button>
-              <span className="text-xs font-semibold text-zinc-400">
-                {usingOfflineAudio ? 'Offline Audio' : 'Streaming Flow'}
+              <span className="text-[11px] font-semibold text-emerald-400/90 tracking-wide">
+                {usingOfflineAudio ? 'Offline Studio' : 'Now Playing'}
                 {sleepCountdownLabel ? ` · Sleep ${sleepCountdownLabel}` : ''}
               </span>
               <button
                 type="button"
                 onClick={() => setPlaylistPickerTrack(currentTrack)}
                 aria-label="Add current song to playlist"
-                className="min-h-[42px] px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold cursor-pointer"
+                className="min-h-[42px] px-3.5 py-2 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold cursor-pointer transition-colors"
               >
                 + Playlist
               </button>
             </div>
 
-            {/* Artwork + Metadata */}
-            <div className="flex flex-col sm:flex-row items-center gap-5">
-              <img
-                src={currentTrack.cover || DEFAULT_AUDIO_COVER_DATA_URI}
-                alt={currentTrack.title}
-                referrerPolicy="no-referrer"
-                onError={(e) => {
-                  e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
-                }}
-                className="w-52 h-52 sm:w-44 sm:h-44 rounded-3xl object-cover bg-zinc-900 shadow-2xl border border-white/15 shrink-0"
-              />
-              <div className="flex-1 min-w-0 text-center sm:text-left space-y-2 w-full">
-                <h3 className="font-display font-bold text-xl sm:text-2xl text-white line-clamp-2">
+            {/* Hero Artwork + Metadata (Screenshot #4 dark emerald studio) */}
+            <div className="flex flex-col items-center text-center gap-4 pt-2">
+              <div className="relative">
+                <div className="absolute -inset-3 rounded-[2rem] bg-emerald-500/15 blur-2xl pointer-events-none" />
+                <img
+                  src={currentTrack.cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                  alt={currentTrack.title}
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                  }}
+                  className="relative w-64 h-64 sm:w-72 sm:h-72 rounded-3xl object-cover bg-zinc-900 shadow-2xl border border-white/10"
+                />
+              </div>
+              <div className="min-w-0 space-y-1.5 w-full px-2">
+                <h3 className="font-display font-extrabold text-2xl sm:text-3xl text-white line-clamp-2 tracking-tight">
                   {currentTrack.title}
                 </h3>
                 <button
@@ -2522,18 +3044,18 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                     setShowFullPlayer(false);
                     void openArtistSpotlight(first);
                   }}
-                  className="text-sm font-semibold text-emerald-400 hover:underline cursor-pointer"
+                  className="text-sm font-semibold text-zinc-400 hover:text-emerald-400 transition-colors cursor-pointer"
                 >
                   {currentTrack.artist}
                 </button>
-                <div className="flex items-center justify-center sm:justify-start gap-2 pt-1 flex-wrap">
+                <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">
                   <button
                     type="button"
                     onClick={() => handleToggleLikeTrack(currentTrack)}
-                    className={`min-h-[38px] px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    className={`min-h-[38px] px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
                       likedIdSet.has(currentTrack.id)
-                        ? 'bg-rose-500/20 text-rose-400'
-                        : 'bg-white/10 text-zinc-200'
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                        : 'bg-white/[0.08] text-zinc-200 hover:bg-white/[0.14]'
                     }`}
                   >
                     <i className={`fa-${likedIdSet.has(currentTrack.id) ? 'solid' : 'regular'} fa-heart`}></i>
@@ -2546,7 +3068,7 @@ export const NovaMusifyView: React.FC<NovaMusifyViewProps> = ({
                         ? void exportMusifyAudioFile(currentTrack, onShowToast)
                         : void startMusifyOfflineDownload(currentTrack, onShowToast)
                     }
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[38px] px-4 py-1.5 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
                   >
                     <i className={`fa-solid ${offlineTrackIdSet.has(currentTrack.id) ? 'fa-file-arrow-down text-emerald-400' : 'fa-download'}`}></i>
                     <span>{offlineTrackIdSet.has(currentTrack.id) ? 'Export Audio' : 'Save Offline'}</span>

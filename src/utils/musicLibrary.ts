@@ -88284,11 +88284,21 @@ let activePostAudioMuted = false;
 let pendingUnlockHandler: ((ev?: Event) => void) | null = null;
 let activePostPlayStateCb: ((state: "playing" | "paused" | "blocked" | "error") => void) | null = null;
 
-export function resolveProxiedMusicUrl(rawUrl: string): string {
+export function resolveProxiedMusicUrl(rawUrl: string, title?: string, artist?: string): string {
   const clean = String(rawUrl || "").trim();
   if (!clean) return "";
   if (clean.startsWith("/api/music/stream")) return clean;
-  if (/^https?:\/\/[^/]*(saavncdn\.com|mzstatic\.com|apple\.com|audius\.co)/i.test(clean)) {
+  if (clean.startsWith("nova-ref://")) {
+    const refId = clean.slice("nova-ref://".length).split(/[/?#]/)[0].trim();
+    if (/^[a-zA-Z0-9_-]{11}$/.test(refId)) {
+      const qs = new URLSearchParams({ ref: refId });
+      if (title) qs.set("title", title);
+      if (artist) qs.set("artist", artist);
+      return `/api/music/stream?${qs.toString()}`;
+    }
+    return "";
+  }
+  if (/^https?:\/\/[^/]*(saavncdn\.com|mzstatic\.com|apple\.com|audius\.co|soundcloud\.cloud|sndcdn\.com)/i.test(clean)) {
     return `/api/music/stream?url=${encodeURIComponent(clean)}`;
   }
   return clean;
@@ -88385,15 +88395,16 @@ export function playSynthesizedMusicSnippet(
   activePostPlayStateCb = options?.onPlayStateChange || null;
 
   const trimmed = String(urlOrTitle || "").trim();
-  const isDirectUrl = /^(https?:\/\/|\/|blob:|data:)/i.test(trimmed);
+  const isDirectUrl = /^(https?:\/\/|\/|blob:|data:|nova-ref:\/\/)/i.test(trimmed);
   const matchedTrack = isDirectUrl
     ? undefined
     : INDIAN_MUSIC_CATALOG.find(
         (t) => t.title.toLowerCase() === trimmed.toLowerCase() || t.id === trimmed
       );
-  const primarySrc = isDirectUrl ? trimmed : (matchedTrack?.url || REAL_AUDIO_TRACKS.romanticAcoustic);
-  const proxySrc = resolveProxiedMusicUrl(primarySrc);
-  let usedProxyFallback = false;
+  const rawSrc = isDirectUrl ? trimmed : (matchedTrack?.url || REAL_AUDIO_TRACKS.romanticAcoustic);
+  const proxySrc = resolveProxiedMusicUrl(rawSrc, matchedTrack?.title, matchedTrack?.artist);
+  const primarySrc = rawSrc.startsWith("nova-ref://") ? (proxySrc || rawSrc) : rawSrc;
+  let usedProxyFallback = primarySrc === proxySrc;
   let switchingToProxy = false;
 
   const audio = new Audio(primarySrc);

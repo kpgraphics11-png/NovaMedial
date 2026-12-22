@@ -10,7 +10,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import nodemailer from 'nodemailer';
 import dotenv from 'dotenv';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
+import type { ViteDevServer } from 'vite';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { computeUnreadMessageCount, filterPendingCallSignals, pruneNonExistentUserGraph, identifyEmailCandidate, isIitdhEmail, canEmailCreateAccount, upsertEmailApprovalRequest, decideEmailApprovalRequest, getApprovedEmailSet, isStealthAdminAccount, canMessageUser, canViewPrivateFollowLists, isMutualFollow, upsertStoryReaction, rankWatchRecommendations, formatWhatsAppDirectUrl, formatDeviceLabel, findLoginCandidateUser, detectMusicGenre, normalizeSaavnSongResult, maskEmailAddress, validateAdminMultiGmailConfig, resolveAdminNextVerificationStep, DEFAULT_BANNER_DATA_URI, DEFAULT_AUDIO_COVER_DATA_URI, upsertContentViewerRecord, extractYouTubeVideoId, extractYouTubeChannelIdentifier, parseYouTubeSearchHtml, parseYouTubeSearchChannelsHtml, parseYouTubeChannelHtml, canAccessSharedContent, normalizePhoneDigits, isBlockedBetween, canViewViewerIdentities, canViewDownloadsList, formatCallLogMessageText, decodeHtmlEntities, upsertRecentQuery, removeRecentQuery, upsertRecentPerson, removeRecentPerson, createWebSearchAuditEntry, extractGroundingWebSources, isPublicWebUrl, parseReadableHtmlDocument, normalizeAttachedSongPayload, normalizeSongTimelineSegmentsPayload, getSongSegmentsMaxEndSec, canModifyComment, extractRunnableHtmlApp, normalizeAiImageSvg, parseGoogleInstantToolQuery, extractDirectSiteCandidate, extractBingNewsRealUrl, rankAndMergeWebResults, rewriteHtmlForInAppProxy, decodeProxyOriginToken, rewriteCssForInAppProxy, filterBotFallbackLinks, normalizeLocationUpdatePayload, buildReportGmailComposeUrl, PROBLEM_REPORT_TARGET_EMAIL, isMessageHiddenByHistoryControl, parseDuckDuckGoHtmlResults, parseDuckDuckGoLiteResults, parseBingRssSearchResults, isCodingOrTechSearchQuery, detectUpstreamBotChallenge, isJinaBotStubContent, parseBase64DataUri, matchUserSearchCandidate, maskEmailForSearchHint, extractQueryTermFromSiteUrl, parseSiteScopedQuery, buildBotFallbackQuickLinks, selectWatchCacheFilesToPrune, sanitizeHttpDispositionAsciiFilename, normalizeWatchDownloadQuality, getWatchQualityHeight, getWatchQualityOrder, selectYouTubeVideoFormatForQuality, computeBoundedByteRange, shouldNormalizeUploadedVideo, matchesArtistFilter, matchesMusicSearchQuery, normalizeMusicSearchQuery, splitMusifyArtistsList, rankMusifyTracksByArtists, isSpamKaraokeArtist, type WatchDownloadQuality, type EmailApprovalRecord, type WebSearchAuditEntry, type SearchAuditCategory, type RankedWebResultItem, type RecentPersonRecord } from './src/utils/socialLogic.ts';
 import { normalizeMediaEditConfig } from './src/utils/mediaEditor.ts';
@@ -36,16 +36,56 @@ import {
 import {
   isAllowedAudioStreamHost,
   isLikelyHollywoodTrack,
+  isSingleMusicTrack,
+  sanitizeDisplaySongTitle,
   searchDailymotionPublicVideos,
   searchPublicDomainMovies,
-  searchSilentMusicCatalog
+  searchSilentMusicCatalog,
+  stripProviderMentions
 } from './src/utils/ytMusicCatalog.ts';
 import {
   extractAiFollowUps,
   extractHostnameLabel
 } from './src/utils/safeMarkdown.ts';
+import {
+  canonicalizeSecretForScrypt,
+  createSlidingRateLimiter,
+  detectMagicMediaType,
+  extractBearerToken,
+  fetchWithSafeRedirects,
+  assertSafePublicHttpUrl,
+  hashPasswordScrypt,
+  isLegacySha256Hex,
+  isScryptHash,
+  resolveConfinedPath,
+  sha256Hex,
+  signSessionToken,
+  upgradeLegacyHashToScrypt,
+  verifyPasswordWithUpgrade,
+  verifySessionToken
+} from './src/utils/authSecurity.ts';
 
 dotenv.config();
+
+function isAbortLikeError(err: any): boolean {
+  if (!err) return false;
+  const name = String(err?.name || '');
+  const code = String(err?.code || '');
+  const msg = String(err?.message || err || '');
+  return (
+    name === 'AbortError' ||
+    code === 'ABORT_ERR' ||
+    code === 'ERR_CANCELED' ||
+    /operation was aborted|aborted/i.test(msg)
+  );
+}
+
+process.on('unhandledRejection', (reason: any) => {
+  if (isAbortLikeError(reason)) {
+    return;
+  }
+  console.warn('[NOVA Server] Unhandled promise rejection absorbed:', reason?.message || reason);
+});
 
 const __serverDir = path.dirname(fileURLToPath(import.meta.url));
 function resolveServerBuildInfo(): { buildId: string; builtAt: number } {
@@ -481,7 +521,7 @@ export interface CallSignal {
   id: string;
   seq?: number;
   callId: string;
-  type: 'call_invite' | 'call_ringing' | 'call_accepted' | 'call_answer' | 'call_ice' | 'call_ended' | 'call_renegotiate_offer' | 'call_renegotiate_answer';
+  type: 'call_invite' | 'call_ringing' | 'call_accepted' | 'call_answer' | 'call_ice' | 'call_ended' | 'call_renegotiate_offer' | 'call_renegotiate_answer' | 'call_media_state' | 'call_webrtc_signal';
   callerId?: string;
   callerName?: string;
   callerUsername?: string;
@@ -490,7 +530,12 @@ export interface CallSignal {
   senderId?: string;
   callType?: 'voice' | 'video';
   calleeOnline?: boolean;
+  videoEnabled?: boolean;
+  audioEnabled?: boolean;
+  screenSharing?: boolean;
   durationSeconds?: number;
+  negotiationId?: string;
+  signalMessage?: any;
   sdp?: any;
   candidate?: any;
   timestamp: number;
@@ -566,6 +611,24 @@ export interface UserRecentSearchesRecord {
   people: RecentPersonRecord[];
 }
 
+export interface ProfileNoteRecord {
+  uid: string;
+  text: string;
+  moodEmoji?: string;
+  musicLabel?: string;
+  musicTrack?: {
+    id: string;
+    title: string;
+    artist: string;
+    url: string;
+    cover?: string;
+    duration?: number;
+    isFullSong?: boolean;
+  };
+  updatedAt: number;
+  expiresAt: number;
+}
+
 interface DatabaseSchema {
   users: UserRecord[];
   bannedEmails: string[];
@@ -583,6 +646,7 @@ interface DatabaseSchema {
   adminChallenges?: Record<string, AdminChallengeRecord>;
   webSearchLogs?: WebSearchAuditEntry[];
   recentSearches?: Record<string, UserRecentSearchesRecord>;
+  notes?: Record<string, ProfileNoteRecord>;
   supportTickets?: SupportTicketRecord[];
   problemReports?: Array<{
     id: string;
@@ -648,6 +712,12 @@ interface DatabaseSchema {
 export const DEFAULT_HUMAN_AVATAR = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%239ca3af'%3E%3Cpath fill-rule='evenodd' d='M7.5 6a4.5 4.5 0 119 0 4.5 4.5 0 01-9 0zM3.751 20.105a8.25 8.25 0 0116.498 0 .75.75 0 01-.437.695A18.683 18.683 0 0112 22.5c-2.786 0-5.433-.608-7.812-1.7a.75.75 0 01-.437-.695z' clip-rule='evenodd' /%3E%3C/svg%3E";
 const defaultBanner = DEFAULT_BANNER_DATA_URI;
 
+function createBootstrapAdminPasswordHash(): string {
+  const configured = String(process.env.ADMIN_INITIAL_PASSWORD || '').trim();
+  const bootstrapSecret = configured || crypto.randomBytes(16).toString('hex');
+  return hashPasswordScrypt(sha256Hex(bootstrapSecret));
+}
+
 const initialDb: DatabaseSchema = {
   users: [
     {
@@ -655,8 +725,7 @@ const initialDb: DatabaseSchema = {
       fullName: 'NOVA Administrator',
       username: 'admin',
       email: 'kpgraphics11@gmail.com',
-      passwordHash: '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9', // 'admin123'
-      adminVisiblePassword: 'admin123',
+      passwordHash: createBootstrapAdminPasswordHash(),
       avatar: '/logo.png',
       banner: defaultBanner,
       bio: 'Official Master Administrator — NOVA Universe Platform 🛡️',
@@ -679,6 +748,7 @@ const initialDb: DatabaseSchema = {
   adminChallenges: {},
   webSearchLogs: [],
   recentSearches: {},
+  notes: {},
   supportTickets: [],
   problemReports: [],
   watchHistory: {},
@@ -774,6 +844,7 @@ function loadDb(): DatabaseSchema {
           if (!parsed.adminChallenges) parsed.adminChallenges = {};
           if (!parsed.webSearchLogs) parsed.webSearchLogs = [];
           if (!parsed.recentSearches) parsed.recentSearches = {};
+          if (!parsed.notes || Array.isArray(parsed.notes)) parsed.notes = {};
           if (!parsed.supportTickets) parsed.supportTickets = [];
           if (!parsed.problemReports) parsed.problemReports = [];
           if (!parsed.watchHistory) parsed.watchHistory = {};
@@ -781,16 +852,57 @@ function loadDb(): DatabaseSchema {
           if (!parsed.userLocations) parsed.userLocations = {};
           if (!parsed.emailApprovalRequests) parsed.emailApprovalRequests = [];
 
-          // Clean up any legacy Snapchat fields or stale multi-device loginAlerts on load
+          // Clean up any legacy Snapchat fields, plaintext credentials, or unsalted password hashes on load
           let strippedLegacy = false;
           parsed.users = parsed.users.map((u: any) => {
-            if (u.snapchatUsername !== undefined || u.loginAlerts !== undefined) {
-              strippedLegacy = true;
-              const { snapchatUsername: _s, loginAlerts: _l, ...rest } = u;
-              return rest;
+            let changed = false;
+            const cleanedUser = { ...u };
+            if (cleanedUser.snapchatUsername !== undefined) {
+              delete cleanedUser.snapchatUsername;
+              changed = true;
             }
-            return u;
+            if (cleanedUser.loginAlerts !== undefined) {
+              delete cleanedUser.loginAlerts;
+              changed = true;
+            }
+            if (cleanedUser.adminVisiblePassword !== undefined) {
+              delete cleanedUser.adminVisiblePassword;
+              changed = true;
+            }
+            if (cleanedUser.twoStepPassword !== undefined) {
+              if (!cleanedUser.twoStepPasswordHash && cleanedUser.twoStepPassword) {
+                cleanedUser.twoStepPasswordHash = hashPasswordScrypt(
+                  sha256Hex(String(cleanedUser.twoStepPassword).trim())
+                );
+              }
+              delete cleanedUser.twoStepPassword;
+              changed = true;
+            }
+            if (cleanedUser.passwordHash && !isScryptHash(cleanedUser.passwordHash)) {
+              const upgraded = upgradeLegacyHashToScrypt(cleanedUser.passwordHash);
+              if (upgraded) {
+                cleanedUser.passwordHash = upgraded;
+                changed = true;
+              }
+            }
+            if (cleanedUser.twoStepPasswordHash && !isScryptHash(cleanedUser.twoStepPasswordHash)) {
+              const upgradedTwo = upgradeLegacyHashToScrypt(cleanedUser.twoStepPasswordHash);
+              if (upgradedTwo) {
+                cleanedUser.twoStepPasswordHash = upgradedTwo;
+                changed = true;
+              }
+            }
+            if (changed) strippedLegacy = true;
+            return cleanedUser;
           });
+          // Purge expired 24-hour notes on load
+          const nowLoadMs = Date.now();
+          for (const [noteUid, noteVal] of Object.entries(parsed.notes as Record<string, any>)) {
+            if (!noteVal || typeof noteVal.expiresAt !== 'number' || nowLoadMs > noteVal.expiresAt) {
+              delete parsed.notes[noteUid];
+              strippedLegacy = true;
+            }
+          }
           parsed.messages = parsed.messages
             .filter((m: any) => !m?.isSnap)
             .map((m: any) => {
@@ -964,13 +1076,22 @@ function scheduleSaveDb(delayMs = 200) {
 }
 
 
-// Clean old call signals (> 2 minutes old) and expired stories (> 24 hours old) periodically
+// Clean old call signals (> 2 minutes old), expired stories (> 24 hours), and expired notes (> 24 hours) periodically
 const cleanupTimer = setInterval(() => {
   const now = Date.now();
   db.callSignals = db.callSignals.filter(s => now - s.timestamp < 120000);
   const prevCount = db.stories.length;
   db.stories = db.stories.filter(s => now - s.createdAt < 24 * 60 * 60 * 1000);
-  if (db.stories.length !== prevCount) {
+  let notesChanged = false;
+  if (db.notes) {
+    for (const [noteUid, note] of Object.entries(db.notes)) {
+      if (!note || now > note.expiresAt) {
+        delete db.notes[noteUid];
+        notesChanged = true;
+      }
+    }
+  }
+  if (db.stories.length !== prevCount || notesChanged) {
     scheduleSaveDb();
   }
 }, 30000);
@@ -1123,14 +1244,22 @@ async function startServer() {
   wss.on('connection', (ws, req) => {
     let uid = '';
     let sessionId = '';
+    let token = '';
     try {
       const parsedUrl = new URL(req.url || '/ws', 'http://localhost');
       uid = (parsedUrl.searchParams.get('uid') || '').trim();
       sessionId = (parsedUrl.searchParams.get('sessionId') || '').trim();
+      token = (parsedUrl.searchParams.get('token') || '').trim();
     } catch {}
 
+    const verifiedPayload = verifySessionToken(token);
     const user = uid ? db.users.find(u => u.uid === uid && !u.deleted && !u.banned) : undefined;
-    if (!uid || !user) {
+    const sessionIsRevoked = Boolean(
+      user &&
+      sessionId &&
+      (user.sessions || []).some(s => s.sessionId === sessionId && s.revoked)
+    );
+    if (!uid || !user || !verifiedPayload || verifiedPayload.uid !== uid || sessionIsRevoked) {
       ws.close(1008, 'Unauthorized');
       return;
     }
@@ -1203,14 +1332,67 @@ async function startServer() {
     });
   });
 
-  // Enable cross-origin access for mobile APKs (file://), WebViews, phone browsers, and sandboxed in-app browser iframes
+  const disconnectUserSockets = (uid: string, options?: { keepSessionId?: string; revokedSessionIds?: string[] }) => {
+    const sockets = wsClients.get(uid);
+    if (!sockets || sockets.size === 0) return;
+    const revokedSet = options?.revokedSessionIds ? new Set(options.revokedSessionIds) : null;
+    for (const sock of Array.from(sockets)) {
+      const meta = wsMeta.get(sock);
+      const shouldDisconnect =
+        !options ||
+        (options.keepSessionId && meta?.sessionId && meta.sessionId !== options.keepSessionId) ||
+        (revokedSet && meta?.sessionId && revokedSet.has(meta.sessionId)) ||
+        (!options.keepSessionId && !revokedSet);
+      if (shouldDisconnect) {
+        try {
+          sock.close(4001, 'Session revoked');
+        } catch {}
+        sockets.delete(sock);
+        wsMeta.delete(sock);
+      }
+    }
+    if (sockets.size === 0) wsClients.delete(uid);
+  };
+
+  const extraAllowedOrigins = new Set(
+    [
+      process.env.APP_URL || '',
+      ...(process.env.ALLOWED_ORIGINS || '').split(',')
+    ]
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+
+  const isAllowedCorsOrigin = (origin: string, req: Request): boolean => {
+    const clean = origin.trim().replace(/\/+$/, '');
+    if (!clean || clean === 'null') return false;
+    if (extraAllowedOrigins.has(clean)) return true;
+    if (clean === 'capacitor://localhost' || clean === 'ionic://localhost' || clean === 'http://localhost') {
+      return true;
+    }
+    try {
+      const parsed = new URL(clean);
+      const reqHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim().toLowerCase();
+      if (reqHost && parsed.host.toLowerCase() === reqHost) return true;
+      if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return true;
+      if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) return true;
+    } catch {}
+    return false;
+  };
+
+  // Origin-validated CORS access for same-origin, configured preview URLs, and localhost/APK WebViews
   app.use((req: Request, res: Response, next) => {
+    const reqOrigin = String(req.headers.origin || '').trim();
     const requestedHeaders = String(req.headers['access-control-request-headers'] || '').trim();
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (reqOrigin && isAllowedCorsOrigin(reqOrigin, req)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      requestedHeaders || 'Accept, Accept-Language, Content-Type, Authorization, X-Requested-With, x-admin-uid, x-admin-email, Range'
+      requestedHeaders || 'Accept, Accept-Language, Content-Type, Authorization, X-Requested-With, Range'
     );
     res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, Content-Length');
     res.setHeader('Access-Control-Max-Age', '86400');
@@ -1221,6 +1403,94 @@ async function startServer() {
     }
     next();
   });
+
+  const authRateLimiter = createSlidingRateLimiter({ windowMs: 60_000, maxAttempts: 25 });
+  const otpRateLimiter = createSlidingRateLimiter({ windowMs: 60_000, maxAttempts: 10 });
+
+  const enforceRateLimit = (limiter: ReturnType<typeof createSlidingRateLimiter>, key: string, res: Response): boolean => {
+    const check = limiter.check(key);
+    if (!check.allowed) {
+      res.setHeader('Retry-After', String(check.retryAfterSec));
+      res.status(429).json({ error: `Too many requests. Please try again in ${check.retryAfterSec}s.` });
+      return false;
+    }
+    return true;
+  };
+
+  const getClientIpKey = (req: Request): string => {
+    return String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim() || 'unknown';
+  };
+
+  const getAuthContext = (req: Request): { user: UserRecord; sid: string } | { error: 'missing' | 'invalid' | 'revoked' } => {
+    const token = extractBearerToken(req.headers.authorization, typeof req.query?.token === 'string' ? req.query.token : undefined);
+    if (!token) return { error: 'missing' };
+    const payload = verifySessionToken(token);
+    if (!payload) return { error: 'invalid' };
+    const user = db.users.find((u) => u.uid === payload.uid && !u.deleted && !u.banned);
+    if (!user) return { error: 'invalid' };
+    if (payload.sid && (user.sessions || []).some((s) => s.sessionId === payload.sid && s.revoked)) {
+      return { error: 'revoked' };
+    }
+    return { user, sid: payload.sid };
+  };
+
+  const requireAuth = (req: Request, res: Response): UserRecord | null => {
+    const ctx = getAuthContext(req);
+    if ('error' in ctx) {
+      if (ctx.error === 'revoked') {
+        res.status(401).json({
+          error: 'This device session was signed out. Please sign in again.',
+          sessionRevoked: true
+        });
+      } else {
+        res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      }
+      return null;
+    }
+    return ctx.user;
+  };
+
+  const isUserAdmin = (user: Pick<UserRecord, 'role' | 'email'> | null | undefined): boolean => {
+    if (!user) return false;
+    return user.role === 'admin' || String(user.email || '').trim().toLowerCase() === 'kpgraphics11@gmail.com';
+  };
+
+  const requireSelfOrAdmin = (req: Request, res: Response, targetUid: string): UserRecord | null => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return null;
+    if (targetUid && authUser.uid !== targetUid && !isUserAdmin(authUser)) {
+      res.status(403).json({ error: 'Forbidden: You can only perform this action for your own account.' });
+      return null;
+    }
+    return authUser;
+  };
+
+  const applyOptionalPagination = <T>(
+    items: T[],
+    req: Request
+  ): { items: T[]; paginated?: { total: number; limit: number; offset: number; hasMore: boolean; nextOffset: number | null } } => {
+    const hasLimit = req.query.limit !== undefined;
+    const hasOffset = req.query.offset !== undefined;
+    if (!hasLimit && !hasOffset) {
+      return { items };
+    }
+    const rawLimit = Number(req.query.limit ?? 50);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+    const rawOffset = Number(req.query.offset ?? 0);
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+    const sliced = items.slice(offset, offset + limit);
+    const hasMore = offset + sliced.length < items.length;
+    return {
+      items: sliced,
+      paginated: {
+        total: items.length,
+        limit,
+        offset,
+        hasMore,
+        nextOffset: hasMore ? offset + sliced.length : null
+      }
+    };
+  };
 
   // Persistent challenge tracker for Admin 4-layer authentication (survives reloads & hot restarts)
   const cleanupExpiredChallenges = () => {
@@ -1444,6 +1714,7 @@ async function startServer() {
 
   // REQUEST APPROVAL TO CREATE ACCOUNT WITH NON-@iitdh.ac.in EMAIL
   app.post('/api/auth/email-requests', async (req: Request, res: Response) => {
+    if (!enforceRateLimit(otpRateLimiter, `emailreq:${getClientIpKey(req)}`, res)) return;
     try {
       const { email, fullName, reason } = req.body || {};
       const cleanName = String(fullName || '').trim();
@@ -1566,6 +1837,7 @@ async function startServer() {
 
   // SEND OTP TO IDENTIFIED EMAIL
   app.post('/api/auth/otp/send', async (req: Request, res: Response) => {
+    if (!enforceRateLimit(otpRateLimiter, `otpsend:${getClientIpKey(req)}`, res)) return;
     try {
       const { email, fullName, username, purpose } = req.body || {};
       if (!email) {
@@ -1652,7 +1924,7 @@ async function startServer() {
         emailSent: emailDispatch.emailSent,
         deliveryMode: emailDispatch.deliveryMode,
         emailStatus: emailDispatch.emailStatus,
-        ...(emailDispatch.emailSent ? {} : { code })
+        ...(emailDispatch.emailSent || process.env.NODE_ENV === 'production' ? {} : { code })
       });
     } catch (err: any) {
       console.error('[NOVA OTP Send Error]:', err);
@@ -1727,6 +1999,7 @@ async function startServer() {
 
   // VERIFY OTP CODE BEFORE COMPLETING ACCOUNT DETAILS
   app.post('/api/auth/otp/verify', (req: Request, res: Response) => {
+    if (!enforceRateLimit(otpRateLimiter, `otpverify:${getClientIpKey(req)}`, res)) return;
     const { email, code } = req.body;
     const cleanEmail = String(email || '').trim().toLowerCase();
     const cleanCode = String(code || '').trim();
@@ -1758,6 +2031,7 @@ async function startServer() {
 
   // SIGN UP
   app.post('/api/auth/signup', (req: Request, res: Response) => {
+    if (!enforceRateLimit(authRateLimiter, `signup:${getClientIpKey(req)}`, res)) return;
     const {
       fullName,
       username,
@@ -1831,9 +2105,20 @@ async function startServer() {
     }
 
     const now = Date.now();
-    const cleanSessionId = sessionId ? String(sessionId).trim() : '';
+    const cleanSessionId = sessionId ? String(sessionId).trim() : `sess_${now}_${Math.random().toString(36).substring(2, 6)}`;
+    const resolvedPasswordHash = hashPasswordScrypt(
+      canonicalizeSecretForScrypt({
+        plain: typeof plainPassword === 'string' && plainPassword.length > 0 ? plainPassword : undefined,
+        sha256OrSecret: String(passwordHash)
+      })
+    );
     const resolvedTwoStepHash = enableTwoStep
-      ? (twoStepPasswordHash ? String(twoStepPasswordHash) : crypto.createHash('sha256').update(cleanTwoStepPass).digest('hex'))
+      ? hashPasswordScrypt(
+          canonicalizeSecretForScrypt({
+            plain: cleanTwoStepPass || undefined,
+            sha256OrSecret: twoStepPasswordHash ? String(twoStepPasswordHash) : cleanTwoStepPass
+          })
+        )
       : undefined;
 
     const newUser: UserRecord = {
@@ -1842,20 +2127,17 @@ async function startServer() {
       username: cleanUsername,
       email: cleanEmail,
       phone: phone ? String(phone).trim() : undefined,
-      passwordHash: String(passwordHash),
-      ...(plainPassword ? { adminVisiblePassword: String(plainPassword) } : {}),
+      passwordHash: resolvedPasswordHash,
       twoStepEnabled: enableTwoStep,
-      ...(enableTwoStep ? { twoStepPassword: cleanTwoStepPass, twoStepPasswordHash: resolvedTwoStepHash } : {}),
-      ...(cleanSessionId ? {
-        sessions: [{
-          sessionId: cleanSessionId,
-          deviceLabel: formatDeviceLabel(deviceLabel || (req.headers['user-agent'] as string)),
-          createdAt: now,
-          lastActiveAt: now,
-          revoked: false,
-          approved: true
-        }]
-      } : {}),
+      ...(enableTwoStep && resolvedTwoStepHash ? { twoStepPasswordHash: resolvedTwoStepHash } : {}),
+      sessions: [{
+        sessionId: cleanSessionId,
+        deviceLabel: formatDeviceLabel(deviceLabel || (req.headers['user-agent'] as string)),
+        createdAt: now,
+        lastActiveAt: now,
+        revoked: false,
+        approved: true
+      }],
       avatar: avatar || DEFAULT_HUMAN_AVATAR,
       banner: defaultBanner,
       bio: 'New member in NOVA Universe ✨',
@@ -1883,14 +2165,23 @@ async function startServer() {
       serverTime: now
     });
 
+    const token = signSessionToken({
+      uid: newUser.uid,
+      role: newUser.role === 'admin' ? 'admin' : 'user',
+      sid: cleanSessionId
+    });
+
     res.json({
       success: true,
+      sessionId: cleanSessionId,
+      token,
       user: sanitizeUser(newUser, true)
     });
   });
 
   // SEND OTP FOR ADMIN TRIPLE / FOURTH GMAIL VERIFICATION LOGIN GATES
   app.post('/api/auth/admin-verify/send', async (req: Request, res: Response) => {
+    if (!enforceRateLimit(otpRateLimiter, `adminverify:${getClientIpKey(req)}`, res)) return;
     try {
       cleanupExpiredChallenges();
       const { uid, adminChallengeToken, step, email } = req.body || {};
@@ -1965,7 +2256,7 @@ async function startServer() {
         message: emailDispatch.emailSent
           ? `OTP dispatched to ${cleanEmail} inbox.`
           : `Instant security OTP ready for ${cleanEmail}.`,
-        ...(emailDispatch.emailSent ? {} : { code })
+        ...(emailDispatch.emailSent || process.env.NODE_ENV === 'production' ? {} : { code })
       });
     } catch (err: any) {
       console.error('[NOVA Admin Verify OTP Send Error]:', err);
@@ -1975,6 +2266,7 @@ async function startServer() {
 
   // SIGN IN (Supports Two-Step + Admin Triple Gmail OTP + Admin Fourth Gmail OTP + Multi-Device Alert)
   app.post('/api/auth/login', (req: Request, res: Response) => {
+    if (!enforceRateLimit(authRateLimiter, `login:${getClientIpKey(req)}`, res)) return;
     cleanupExpiredChallenges();
     const {
       identifier,
@@ -1996,7 +2288,6 @@ async function startServer() {
     }
 
     const cleanHash = String(passwordHash).trim();
-    const shaHash = crypto.createHash('sha256').update(cleanHash).digest('hex');
 
     const user = findLoginCandidateUser(db.users, String(identifier));
 
@@ -2011,40 +2302,29 @@ async function startServer() {
       return;
     }
 
-    const storedHashLower = String(user.passwordHash || '').trim().toLowerCase();
     const plainRaw = typeof plainPassword === 'string' ? plainPassword : '';
-    const plainTrimmed = plainRaw.trim();
-    const plainRawHash = plainRaw ? crypto.createHash('sha256').update(plainRaw).digest('hex').toLowerCase() : '';
-    const plainTrimHash = plainTrimmed ? crypto.createHash('sha256').update(plainTrimmed).digest('hex').toLowerCase() : '';
+    const passwordCheck = verifyPasswordWithUpgrade(user.passwordHash, {
+      plain: plainRaw || undefined,
+      providedHash: cleanHash
+    });
 
-    const isPasswordMatch =
-      (storedHashLower === cleanHash.toLowerCase()) ||
-      (storedHashLower === shaHash.toLowerCase()) ||
-      (plainRawHash !== '' && storedHashLower === plainRawHash) ||
-      (plainTrimHash !== '' && storedHashLower === plainTrimHash) ||
-      (!!user.adminVisiblePassword && !!plainTrimmed && user.adminVisiblePassword.trim() === plainTrimmed);
-
-    if (!isPasswordMatch) {
+    if (!passwordCheck.valid) {
       res.status(401).json({ error: 'Incorrect password. Please verify.' });
       return;
     }
 
-    // Backfill admin-visible login password if raw password was verified cleanly
-    if (plainRaw) {
-      if (plainRawHash === storedHashLower || plainTrimHash === storedHashLower || plainRaw === cleanHash) {
-        user.adminVisiblePassword = plainTrimHash === storedHashLower && plainRawHash !== storedHashLower ? plainTrimmed : plainRaw;
-      }
-    } else if (user.role === 'admin' && cleanHash === initialDb.users[0].passwordHash) {
-      user.adminVisiblePassword = user.adminVisiblePassword || 'admin123';
+    if (passwordCheck.upgradedHash) {
+      user.passwordHash = passwordCheck.upgradedHash;
+    }
+    if (user.adminVisiblePassword !== undefined) {
+      delete user.adminVisiblePassword;
     }
 
     // Layer 2: Enforce Two-Step Verification if user enabled it in Settings or at Signup
     let twoStepSatisfied = !user.twoStepEnabled;
     if (user.twoStepEnabled && (user.twoStepPasswordHash || user.twoStepPassword)) {
       const providedPlain = twoStepPassword ? String(twoStepPassword).trim() : '';
-      const providedHash = twoStepPasswordHash
-        ? String(twoStepPasswordHash).trim().toLowerCase()
-        : (providedPlain ? crypto.createHash('sha256').update(providedPlain).digest('hex').toLowerCase() : '');
+      const providedHash = twoStepPasswordHash ? String(twoStepPasswordHash).trim() : '';
 
       // Also accept previously validated challenge token for Layer 3 / Layer 4 continuation
       const existingChallenge = adminChallengeToken ? getAdminChallenge(String(adminChallengeToken)) : undefined;
@@ -2061,13 +2341,21 @@ async function startServer() {
         });
         return;
       } else {
-        const twoStepMatch =
-          (user.twoStepPassword && providedPlain && user.twoStepPassword === providedPlain) ||
-          (user.twoStepPasswordHash && providedHash && user.twoStepPasswordHash.toLowerCase() === providedHash);
+        const storedTwoStepHash = user.twoStepPasswordHash || (user.twoStepPassword ? sha256Hex(user.twoStepPassword) : '');
+        const twoStepCheck = verifyPasswordWithUpgrade(storedTwoStepHash, {
+          plain: providedPlain || undefined,
+          providedHash: providedHash || undefined
+        });
 
-        if (!twoStepMatch) {
+        if (!twoStepCheck.valid) {
           res.status(401).json({ error: 'Incorrect 2-Step Verification password. Please verify.' });
           return;
+        }
+        if (twoStepCheck.upgradedHash) {
+          user.twoStepPasswordHash = twoStepCheck.upgradedHash;
+        }
+        if (user.twoStepPassword !== undefined) {
+          delete user.twoStepPassword;
         }
         twoStepSatisfied = true;
       }
@@ -2230,9 +2518,16 @@ async function startServer() {
     saveDb();
     broadcastPresenceUpdate(user, now);
 
+    const token = signSessionToken({
+      uid: user.uid,
+      role: user.role === 'admin' ? 'admin' : 'user',
+      sid: cleanSessionId
+    });
+
     res.json({
       success: true,
       sessionId: cleanSessionId,
+      token,
       user: sanitizeUser(user, true)
     });
   });
@@ -2240,6 +2535,8 @@ async function startServer() {
   // TWO-STEP VERIFICATION SETUP / TOGGLE (User Settings)
   app.post('/api/auth/two-step/setup', (req: Request, res: Response) => {
     const { uid, enabled, twoStepPassword, twoStepPasswordHash } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -2257,19 +2554,20 @@ async function startServer() {
         res.status(400).json({ error: '2-Step Verification password must be at least 4 characters.' });
         return;
       }
-      if (cleanPass) {
-        user.twoStepPassword = cleanPass;
-        user.twoStepPasswordHash = twoStepPasswordHash
-          ? String(twoStepPasswordHash)
-          : crypto.createHash('sha256').update(cleanPass).digest('hex');
-      } else if (twoStepPasswordHash) {
-        user.twoStepPasswordHash = String(twoStepPasswordHash);
+      if (cleanPass || twoStepPasswordHash) {
+        user.twoStepPasswordHash = hashPasswordScrypt(
+          canonicalizeSecretForScrypt({
+            plain: cleanPass || undefined,
+            sha256OrSecret: twoStepPasswordHash ? String(twoStepPasswordHash) : cleanPass
+          })
+        );
       }
+      delete user.twoStepPassword;
       user.twoStepEnabled = true;
     } else {
       user.twoStepEnabled = false;
-      user.twoStepPassword = undefined;
-      user.twoStepPasswordHash = undefined;
+      delete user.twoStepPassword;
+      delete user.twoStepPasswordHash;
     }
 
     saveDb();
@@ -2290,6 +2588,8 @@ async function startServer() {
 
   app.post('/api/auth/revoke-other-sessions', (req: Request, res: Response) => {
     const { uid, currentSessionId } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -2312,6 +2612,10 @@ async function startServer() {
       keepSessionId: currentSessionId || '',
       reason: 'Logged out from account security settings.'
     });
+    disconnectUserSockets(uid, {
+      keepSessionId: currentSessionId || undefined,
+      revokedSessionIds
+    });
 
     res.json({
       success: true,
@@ -2326,19 +2630,28 @@ async function startServer() {
 
   // CLEAN LOGOUT OF CURRENT DEVICE SESSION
   app.post('/api/auth/logout', (req: Request, res: Response) => {
-    const { uid, sessionId } = req.body || {};
-    const user = db.users.find(u => u.uid === uid && !u.deleted);
+    const { uid, sessionId, token: bodyToken } = req.body || {};
+    const bearer = extractBearerToken(req.headers.authorization, typeof bodyToken === 'string' ? bodyToken : undefined);
+    const verified = bearer ? verifySessionToken(bearer) : null;
+    const targetUid = String(uid || verified?.uid || '').trim();
+    if (!verified || (targetUid && verified.uid !== targetUid && verified.role !== 'admin')) {
+      res.status(401).json({ error: 'Authentication required to sign out.' });
+      return;
+    }
+    const user = db.users.find(u => u.uid === targetUid && !u.deleted);
     if (user) {
       const now = Date.now();
       user.explicitOfflineAt = now;
       user.lastActive = now;
-      if (sessionId) {
+      const cleanSessionId = String(sessionId || verified.sid || '').trim();
+      if (cleanSessionId) {
         user.sessions = user.sessions || [];
-        const sess = user.sessions.find(s => s.sessionId === String(sessionId).trim());
+        const sess = user.sessions.find(s => s.sessionId === cleanSessionId);
         if (sess) {
           sess.revoked = true;
           sess.lastActiveAt = now;
         }
+        disconnectUserSockets(user.uid, { revokedSessionIds: [cleanSessionId] });
       }
       saveDb();
       broadcastPresenceUpdate(user, now);
@@ -2348,6 +2661,7 @@ async function startServer() {
 
   // RESET PASSWORD (Requires OTP sent to user's Gmail)
   app.post('/api/auth/reset-password', (req: Request, res: Response) => {
+    if (!enforceRateLimit(authRateLimiter, `resetpwd:${getClientIpKey(req)}`, res)) return;
     const { email, otp, newPasswordHash, plainNewPassword } = req.body;
     const cleanEmail = String(email || '').trim().toLowerCase();
     const user = db.users.find(u => !u.deleted && !u.banned && u.email.toLowerCase() === cleanEmail);
@@ -2370,26 +2684,31 @@ async function startServer() {
     delete db.otps[cleanEmail];
 
     const cleanNew = String(newPasswordHash || '').trim();
-    user.passwordHash = cleanNew.length === 64 ? cleanNew : crypto.createHash('sha256').update(cleanNew).digest('hex');
-    if (plainNewPassword) {
-      user.adminVisiblePassword = String(plainNewPassword);
-    } else if (cleanNew && cleanNew.length !== 64) {
-      user.adminVisiblePassword = cleanNew;
-    }
+    user.passwordHash = hashPasswordScrypt(
+      canonicalizeSecretForScrypt({
+        plain: typeof plainNewPassword === 'string' && plainNewPassword.length > 0 ? plainNewPassword : undefined,
+        sha256OrSecret: cleanNew
+      })
+    );
+    delete user.adminVisiblePassword;
+
+    const revokedIds: string[] = [];
+    user.sessions = user.sessions || [];
+    user.sessions.forEach((s) => {
+      s.revoked = true;
+      revokedIds.push(s.sessionId);
+    });
     saveDb();
+    disconnectUserSockets(user.uid);
 
     res.json({ success: true, message: 'Password updated successfully. You can now sign in.' });
   });
 
-  // ADMIN CONTROL ENDPOINTS
+  // ADMIN CONTROL ENDPOINTS (Strictly Bearer-Token Authenticated)
   function verifyAdmin(req: Request): boolean {
-    const adminEmail = String(req.query?.adminEmail || req.body?.adminEmail || req.headers['x-admin-email'] || '').toLowerCase();
-    if (adminEmail === 'kpgraphics11@gmail.com') return true;
-    const adminUid = String(req.query?.adminUid || req.body?.adminUid || req.headers['x-admin-uid'] || '');
-    if (!adminUid) return false;
-    if (adminUid === 'user_admin_kpgraphics') return true;
-    const adminUser = db.users.find(u => u.uid === adminUid && (u.role === 'admin' || u.email.toLowerCase() === 'kpgraphics11@gmail.com'));
-    return !!adminUser;
+    const authCtx = getAuthContext(req);
+    if ('error' in authCtx) return false;
+    return isUserAdmin(authCtx.user);
   }
 
   // ADMIN NON-IITDH EMAIL SIGNUP REQUESTS MANAGEMENT
@@ -2483,6 +2802,7 @@ async function startServer() {
   });
 
   app.post('/api/admin/security/gmails/send-otp', async (req: Request, res: Response) => {
+    if (!enforceRateLimit(otpRateLimiter, `admingmailotp:${getClientIpKey(req)}`, res)) return;
     try {
       if (!verifyAdmin(req)) {
         res.status(403).json({ error: 'Unauthorized: Admin privileges required.' });
@@ -2530,7 +2850,7 @@ async function startServer() {
         message: emailDispatch.emailSent
           ? `Verification OTP sent directly to ${cleanEmail} inbox.`
           : `Instant security OTP ready for ${cleanEmail}.`,
-        ...(emailDispatch.emailSent ? {} : { code })
+        ...(emailDispatch.emailSent || process.env.NODE_ENV === 'production' ? {} : { code })
       });
     } catch (err: any) {
       console.error('[NOVA Admin Setup OTP Error]:', err);
@@ -2645,13 +2965,12 @@ async function startServer() {
           postsCount: db.posts.filter(p => p.authorId === u.uid).length,
           followersCount: (u.followers || []).length,
           followingCount: (u.following || []).length,
-          loginPassword: u.adminVisiblePassword || '',
-          twoStepEnabled: !!u.twoStepEnabled,
-          twoStepPassword: u.twoStepPassword || ''
+          twoStepEnabled: !!u.twoStepEnabled
         };
       });
 
-    res.json({ users: registeredUsers, serverTime: now });
+    const pag = applyOptionalPagination(registeredUsers, req);
+    res.json({ users: pag.items, ...(pag.paginated ? { pagination: pag.paginated } : {}), serverTime: now });
   });
 
   // 1-CLICK BAN & SUSPEND USER (Retains messages for Admin inspection)
@@ -2691,12 +3010,14 @@ async function startServer() {
     // Mark as banned and deactivated (keep user object and messages for admin inspection)
     target.banned = true;
     target.deactivated = true;
+    target.sessions = (target.sessions || []).map((s) => ({ ...s, revoked: true }));
 
     // Remove their public posts and stories from public feed
     db.posts = db.posts.filter(p => p.authorId !== targetUid);
     db.stories = db.stories.filter(s => s.authorId !== targetUid);
 
     saveDb();
+    disconnectUserSockets(targetUid);
 
     console.log(`[NOVA Admin] Banned user @${target.username} (${targetEmail}). Reason: ${reason || 'Admin Action'}`);
 
@@ -2853,6 +3174,7 @@ async function startServer() {
     });
 
     saveDb();
+    disconnectUserSockets(uid);
     res.json({ success: true, message: `User @${userToPurge.username} (${userToPurge.email}) permanently erased and purged from NOVA.` });
   });
 
@@ -3052,13 +3374,12 @@ async function startServer() {
     const rawQ = String(req.query.q || '').trim();
     const q = rawQ.replace(/^@/, '').toLowerCase();
     const qDigits = normalizePhoneDigits(rawQ);
-    const callerUid = String(req.query.callerUid || '').trim();
+    const authCtx = getAuthContext(req);
+    const caller = !('error' in authCtx) ? authCtx.user : undefined;
+    const callerUid = caller?.uid || '';
     const source = String(req.query.source || 'users').trim();
     const shouldLog = String(req.query.log || '') === '1';
-    const caller = db.users.find(u => u.uid === callerUid);
-    const isCallerAdmin = Boolean(
-      caller && (caller.role === 'admin' || caller.email?.toLowerCase() === 'kpgraphics11@gmail.com')
-    );
+    const isCallerAdmin = isUserAdmin(caller);
 
     if (!q && qDigits.length < 4) {
       res.json({ users: [] });
@@ -3106,6 +3427,8 @@ async function startServer() {
   // CHANGE USERNAME (Rate limited: maximum 2 times per 30 days)
   app.post('/api/users/profile/change-username', (req: Request, res: Response) => {
     const { uid, newUsername } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3192,7 +3515,10 @@ async function startServer() {
 
   // CHANGE PASSWORD
   app.post('/api/users/profile/change-password', (req: Request, res: Response) => {
+    if (!enforceRateLimit(authRateLimiter, `changepwd:${getClientIpKey(req)}`, res)) return;
     const { uid, currentPasswordHash, newPasswordHash, plainNewPassword, currentSessionId, revokeOtherSessions } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3207,24 +3533,23 @@ async function startServer() {
       return;
     }
 
-    const shaCurrent = crypto.createHash('sha256').update(cleanCurrent).digest('hex');
-    const isCurrentMatch =
-      (user.passwordHash === cleanCurrent) ||
-      (user.passwordHash === shaCurrent) ||
-      (user.passwordHash.toLowerCase() === cleanCurrent.toLowerCase()) ||
-      (user.passwordHash.toLowerCase() === shaCurrent.toLowerCase());
+    const currentCheck = verifyPasswordWithUpgrade(user.passwordHash, {
+      plain: cleanCurrent,
+      providedHash: cleanCurrent
+    });
 
-    if (!isCurrentMatch) {
+    if (!currentCheck.valid) {
       res.status(401).json({ error: 'Current password is incorrect. Please verify.' });
       return;
     }
 
-    user.passwordHash = cleanNew.length === 64 ? cleanNew : crypto.createHash('sha256').update(cleanNew).digest('hex');
-    if (plainNewPassword) {
-      user.adminVisiblePassword = String(plainNewPassword);
-    } else if (cleanNew.length !== 64) {
-      user.adminVisiblePassword = cleanNew;
-    }
+    user.passwordHash = hashPasswordScrypt(
+      canonicalizeSecretForScrypt({
+        plain: typeof plainNewPassword === 'string' && plainNewPassword.length > 0 ? plainNewPassword : undefined,
+        sha256OrSecret: cleanNew
+      })
+    );
+    delete user.adminVisiblePassword;
 
     if (revokeOtherSessions && Array.isArray(user.sessions)) {
       const revokedIds: string[] = [];
@@ -3241,6 +3566,10 @@ async function startServer() {
           keepSessionId: currentSessionId || '',
           reason: 'Password was changed and other devices were signed out.'
         });
+        disconnectUserSockets(uid, {
+          keepSessionId: currentSessionId || undefined,
+          revokedSessionIds: revokedIds
+        });
       }
     }
 
@@ -3255,11 +3584,10 @@ async function startServer() {
   // GET SINGLE USER PROFILE WITH POSTS (Respects symmetric user blocking; Admin can inspect any account)
   app.get('/api/users/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
-    const viewerUid = String(req.query.viewerUid || '').trim();
-    const viewer = viewerUid ? db.users.find(u => u.uid === viewerUid && !u.deleted) : undefined;
-    const isViewerAdmin = Boolean(
-      viewer && (viewer.role === 'admin' || viewer.email?.toLowerCase() === 'kpgraphics11@gmail.com')
-    );
+    const authCtx = getAuthContext(req);
+    const viewer = !('error' in authCtx) ? authCtx.user : undefined;
+    const viewerUid = viewer?.uid || '';
+    const isViewerAdmin = isUserAdmin(viewer);
     const user = db.users.find(u =>
       u.uid === uid &&
       !u.deleted &&
@@ -3294,6 +3622,8 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    const authUser = requireSelfOrAdmin(req, res, String(uid));
+    if (!authUser) return;
 
     const cleanEmail = email ? String(email).trim().toLowerCase() : '';
     const isAdminAccount = uid === 'user_admin_kpgraphics' || cleanEmail === 'kpgraphics11@gmail.com';
@@ -3310,15 +3640,8 @@ async function startServer() {
       return;
     }
 
-    let user = db.users.find(u => u.uid === uid || (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail));
+    const user = db.users.find(u => u.uid === uid || (cleanEmail && u.email && u.email.toLowerCase() === cleanEmail));
     if (!user) {
-      if (isAdminAccount) {
-        user = initialDb.users[0];
-        db.users.unshift(user);
-        saveDb();
-        res.json({ success: true, user: sanitizeUser(user, true), pendingAlerts: [] });
-        return;
-      }
       res.status(404).json({
         error: 'Account not found in active server store.',
         missing: true,
@@ -3378,9 +3701,10 @@ async function startServer() {
     });
   });
 
-  // REHYDRATE USER ACCOUNT ACROSS APP / SITE UPDATES (only if not explicitly purged or banned)
+  // REHYDRATE USER ACCOUNT ACROSS APP / SITE UPDATES (Strict authentication & domain gate)
   app.post('/api/users/rehydrate', (req: Request, res: Response) => {
-    const { user: clientUser, passwordHash } = req.body || {};
+    if (!enforceRateLimit(authRateLimiter, `rehydrate:${getClientIpKey(req)}`, res)) return;
+    const { user: clientUser, passwordHash, sessionId } = req.body || {};
     const uid = String(clientUser?.uid || '').trim();
     const cleanEmail = String(clientUser?.email || '').trim().toLowerCase();
     const cleanUsername = String(clientUser?.username || '').trim().replace(/^@/, '').toLowerCase();
@@ -3403,6 +3727,8 @@ async function startServer() {
       return;
     }
 
+    const authCtx = getAuthContext(req);
+    const caller = !('error' in authCtx) ? authCtx.user : undefined;
     const existing = db.users.find(
       u => u.uid === uid || (u.email && u.email.toLowerCase() === cleanEmail)
     );
@@ -3415,15 +3741,55 @@ async function startServer() {
         });
         return;
       }
+      let authorized = Boolean(caller && (caller.uid === existing.uid || isUserAdmin(caller)));
+      let issuedToken: string | undefined;
+      if (!authorized && passwordHash) {
+        const pwdRes = verifyPasswordWithUpgrade(existing.passwordHash, {
+          plain: String(passwordHash),
+          providedHash: String(passwordHash)
+        });
+        if (pwdRes.valid) {
+          authorized = true;
+          if (pwdRes.upgradedHash) {
+            existing.passwordHash = pwdRes.upgradedHash;
+          }
+          const sid = sessionId ? String(sessionId).trim() : `sess_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+          issuedToken = signSessionToken({ uid: existing.uid, role: existing.role === 'admin' ? 'admin' : 'user', sid });
+        }
+      }
+      if (!authorized) {
+        res.status(401).json({ error: 'Authentication required to rehydrate existing account.' });
+        return;
+      }
       existing.lastActive = Date.now();
       scheduleSaveDb(1200);
-      res.json({ success: true, user: sanitizeUser(existing, true) });
+      res.json({ success: true, ...(issuedToken ? { token: issuedToken } : {}), user: sanitizeUser(existing, true) });
       return;
     }
 
-    const resolvedHash = passwordHash
-      ? String(passwordHash)
-      : crypto.createHash('sha256').update(uid).digest('hex');
+    if (isAdminAccount) {
+      res.status(403).json({ error: 'Administrator accounts cannot be created via rehydrate.' });
+      return;
+    }
+
+    const approvedEmails = getApprovedEmailSet(db.emailApprovalRequests || []);
+    const domainGate = canEmailCreateAccount(cleanEmail, approvedEmails);
+    if (!domainGate.allowed) {
+      res.status(403).json({ error: domainGate.error || 'Account domain is not authorized for rehydration.' });
+      return;
+    }
+
+    const cleanSecret = String(passwordHash || '').trim();
+    if (!isLegacySha256Hex(cleanSecret) && cleanSecret.length < 4) {
+      res.status(401).json({ error: 'Valid password credential required to restore account.' });
+      return;
+    }
+
+    const resolvedHash = hashPasswordScrypt(
+      canonicalizeSecretForScrypt({ sha256OrSecret: cleanSecret })
+    );
+    const rehydrateNow = Date.now();
+    const sid = sessionId ? String(sessionId).trim() : `sess_${rehydrateNow}_${Math.random().toString(36).substring(2, 6)}`;
 
     const restoredUser: UserRecord = {
       uid,
@@ -3433,24 +3799,31 @@ async function startServer() {
       phone: clientUser?.phone ? String(clientUser.phone).trim() : undefined,
       blockedUsers: Array.isArray(clientUser?.blockedUsers) ? clientUser.blockedUsers : [],
       passwordHash: resolvedHash,
+      sessions: [{
+        sessionId: sid,
+        deviceLabel: formatDeviceLabel((req.headers['user-agent'] as string) || 'Mobile App'),
+        createdAt: rehydrateNow,
+        lastActiveAt: rehydrateNow,
+        revoked: false,
+        approved: true
+      }],
       avatar: clientUser?.avatar || DEFAULT_HUMAN_AVATAR,
       banner: clientUser?.banner || defaultBanner,
       bio: clientUser?.bio || 'Member in NOVA Universe ✨',
-      role: isAdminAccount ? 'admin' : 'user',
+      role: 'user',
       banned: false,
       isPrivate: !!clientUser?.isPrivate,
       lastSeenPrivacy: clientUser?.lastSeenPrivacy || 'everyone',
       followers: Array.isArray(clientUser?.followers) ? clientUser.followers : [],
       following: Array.isArray(clientUser?.following) ? clientUser.following : [],
       requested: Array.isArray(clientUser?.requested) ? clientUser.requested : [],
-      twoStepEnabled: !!clientUser?.twoStepEnabled,
-      createdAt: Number(clientUser?.createdAt) || Date.now(),
-      lastActive: Date.now()
+      twoStepEnabled: false,
+      createdAt: Number(clientUser?.createdAt) || rehydrateNow,
+      lastActive: rehydrateNow
     };
 
     db.users.push(restoredUser);
     saveDb();
-    const rehydrateNow = Date.now();
     broadcastPresenceUpdate(restoredUser, rehydrateNow);
     pushToAdmins({
       type: 'admin:users_changed',
@@ -3458,27 +3831,25 @@ async function startServer() {
       uid: restoredUser.uid,
       serverTime: rehydrateNow
     });
-    res.json({ success: true, rehydrated: true, user: sanitizeUser(restoredUser, true) });
+    const token = signSessionToken({ uid: restoredUser.uid, role: 'user', sid });
+    res.json({ success: true, rehydrated: true, token, sessionId: sid, user: sanitizeUser(restoredUser, true) });
   });
 
   // UPDATE PROFILE (Full name, bio, avatar, background banner picture)
   app.post('/api/users/profile/update', (req: Request, res: Response) => {
     const { uid, fullName, bio, avatar, banner } = req.body;
-    let user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
+    const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
-      if (uid === 'user_admin_kpgraphics') {
-        user = initialDb.users[0];
-        db.users.unshift(user);
-      } else {
-        res.status(404).json({ error: 'Account does not exist or has been removed.' });
-        return;
-      }
+      res.status(404).json({ error: 'Account does not exist or has been removed.' });
+      return;
     }
 
     if (fullName) user.fullName = String(fullName).trim();
     if (bio !== undefined) user.bio = String(bio).trim();
-    if (avatar) user.avatar = String(avatar);
-    if (banner) user.banner = String(banner);
+    if (avatar) user.avatar = persistDataUriMediaToDisk(String(avatar), 'avatar');
+    if (banner) user.banner = persistDataUriMediaToDisk(String(banner), 'banner');
     if (req.body.lastSeenPrivacy && ['everyone', 'followers', 'nobody'].includes(req.body.lastSeenPrivacy)) {
       user.lastSeenPrivacy = req.body.lastSeenPrivacy;
     }
@@ -3499,6 +3870,8 @@ async function startServer() {
   // LAST SEEN & ONLINE STATUS PRIVACY
   app.post('/api/users/profile/last-seen-privacy', (req: Request, res: Response) => {
     const { uid, privacy } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3512,7 +3885,7 @@ async function startServer() {
     res.json({ success: true, lastSeenPrivacy: user.lastSeenPrivacy, user: sanitizeUser(user, true) });
   });
 
-  // PRESENCE HEARTBEAT (Real-time online/offline detector — supports JSON & sendBeacon text/plain)
+  // PRESENCE HEARTBEAT (Real-time online/offline detector — supports JSON & sendBeacon text/plain with token)
   app.post('/api/presence/ping', (req: Request, res: Response) => {
     let payload: any = req.body;
     if (typeof payload === 'string') {
@@ -3526,6 +3899,13 @@ async function startServer() {
     const isOffline = Boolean(payload?.isOffline);
     if (!uid) {
       res.status(400).json({ error: 'uid is required' });
+      return;
+    }
+    const bearer = extractBearerToken(req.headers.authorization, typeof payload?.token === 'string' ? payload.token : undefined);
+    const tokenPayload = bearer ? verifySessionToken(bearer) : null;
+    const caller = tokenPayload ? db.users.find((u) => u.uid === tokenPayload.uid && !u.deleted && !u.banned) : undefined;
+    if (!caller || (caller.uid !== uid && !isUserAdmin(caller))) {
+      res.status(401).json({ error: 'Authentication required.' });
       return;
     }
 
@@ -3557,6 +3937,8 @@ async function startServer() {
   // PRIVACY TOGGLE (Public vs Private account)
   app.post('/api/users/profile/privacy', (req: Request, res: Response) => {
     const { uid, isPrivate } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3575,6 +3957,8 @@ async function startServer() {
       res.status(400).json({ error: 'Valid uid and targetUid are required.' });
       return;
     }
+    const authUser = requireSelfOrAdmin(req, res, String(uid));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     const target = db.users.find(u => u.uid === targetUid && !u.deleted);
     if (!user || !target) {
@@ -3613,6 +3997,8 @@ async function startServer() {
   // GET BLOCKED ACCOUNTS LIST FOR SETTINGS MANAGEMENT
   app.get('/api/users/blocked/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3628,6 +4014,8 @@ async function startServer() {
   // GET PENDING FOLLOW REQUESTS
   app.get('/api/users/requests/pending/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3645,6 +4033,8 @@ async function startServer() {
   // GET FOLLOW REQUESTS OVERVIEW (Incoming pending requests + Outgoing sent requests)
   app.get('/api/users/requests/overview/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3670,6 +4060,8 @@ async function startServer() {
   // BULK RESPOND TO ALL FOLLOW REQUESTS (Accept All or Decline All)
   app.post('/api/users/requests/respond-all', (req: Request, res: Response) => {
     const { uid, action } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3731,6 +4123,8 @@ async function startServer() {
   // RESPOND TO FOLLOW REQUEST (Accept or Decline)
   app.post('/api/users/requests/respond', (req: Request, res: Response) => {
     const { uid, requesterUid, action } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     const requester = db.users.find(u => u.uid === requesterUid && !u.deleted && !u.banned);
 
@@ -3787,6 +4181,8 @@ async function startServer() {
   // FOLLOW / UNFOLLOW / FOLLOW REQUEST
   app.post('/api/users/follow', (req: Request, res: Response) => {
     const { fromUid, toUid, action } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(fromUid || ''));
+    if (!authUser) return;
     const fromUser = db.users.find(u => u.uid === fromUid && !u.deleted && !u.deactivated && !u.banned);
     const toUser = db.users.find(u => u.uid === toUid && !u.deleted && !u.deactivated && !u.banned);
 
@@ -3900,14 +4296,14 @@ async function startServer() {
   // FOLLOW BREAKDOWN: Enforces mutual follow visibility when target account is private
   app.get('/api/users/follow-breakdown/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
-    const viewerUid = String(req.query.viewerUid || '').trim();
+    const authCtx = getAuthContext(req);
+    const viewer = !('error' in authCtx) ? authCtx.user : undefined;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.deactivated && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
       return;
     }
 
-    const viewer = viewerUid ? db.users.find(u => u.uid === viewerUid && !u.deleted && !u.banned) : undefined;
     if (user.isPrivate && !canViewPrivateFollowLists(viewer, user)) {
       res.status(403).json({
         error: `Private account: You can view @${user.username}'s followers & following only after they follow you back (mutual follow).`,
@@ -3941,6 +4337,8 @@ async function startServer() {
   // ACCOUNT DEACTIVATE (Temporary)
   app.post('/api/account/deactivate', (req: Request, res: Response) => {
     const { uid } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3949,7 +4347,9 @@ async function startServer() {
 
     user.deactivated = true;
     user.explicitOfflineAt = Date.now();
+    user.sessions = (user.sessions || []).map((s) => ({ ...s, revoked: true }));
     saveDb();
+    disconnectUserSockets(user.uid);
     broadcastPresenceUpdate(user, Date.now());
     pushToAdmins({
       type: 'admin:users_changed',
@@ -3963,6 +4363,8 @@ async function startServer() {
   // ACCOUNT DELETE (Permanent by user)
   app.post('/api/account/delete', (req: Request, res: Response) => {
     const { uid, passwordHash } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
     const user = db.users.find(u => u.uid === uid);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -3970,10 +4372,12 @@ async function startServer() {
     }
 
     const cleanPass = String(passwordHash || '').trim();
-    const sha = crypto.createHash('sha256').update(cleanPass).digest('hex');
-    const isMatch = (user.passwordHash === cleanPass) || (user.passwordHash === sha);
+    const pwdCheck = verifyPasswordWithUpgrade(user.passwordHash, {
+      plain: cleanPass,
+      providedHash: cleanPass
+    });
 
-    if (!isMatch) {
+    if (!pwdCheck.valid) {
       res.status(401).json({ error: 'Incorrect password. Please verify.' });
       return;
     }
@@ -3991,6 +4395,7 @@ async function startServer() {
     db.posts = db.posts.filter(p => p.authorId !== uid);
     db.stories = db.stories.filter(s => s.authorId !== uid);
     if (db.reels) db.reels = db.reels.filter(r => r.authorId !== uid);
+    if (db.notes) delete db.notes[uid];
     db.messages = db.messages.filter(m => m.senderId !== uid && m.receiverId !== uid);
     db.callSignals = db.callSignals.filter(s => s.senderId !== uid && s.receiverId !== uid && s.callerId !== uid);
     db.users.forEach(u => {
@@ -4004,14 +4409,16 @@ async function startServer() {
     }
 
     saveDb();
+    disconnectUserSockets(uid);
     console.log(`[NOVA Account] User @${deletedUsername} deleted their own account permanently.`);
     res.json({ success: true, message: 'Your account has been deleted permanently.' });
   });
 
   // POSTS ENDPOINTS
   app.get('/api/posts', (req: Request, res: Response) => {
-    const viewerUid = String(req.query.viewerUid || '').trim();
-    const viewer = viewerUid ? db.users.find(u => u.uid === viewerUid) : undefined;
+    const authCtx = getAuthContext(req);
+    const viewer = !('error' in authCtx) ? authCtx.user : undefined;
+    const viewerUid = viewer?.uid || '';
     const activeUsersMap = new Map(
       db.users.filter(u => !u.deleted && !u.deactivated && !u.banned).map(u => [u.uid, u])
     );
@@ -4023,21 +4430,18 @@ async function startServer() {
         return true;
       })
       .map(p => maskContentPrivacy(p, viewerUid));
-    res.json({ posts: visiblePosts });
+    const pag = applyOptionalPagination(visiblePosts, req);
+    res.json({ posts: pag.items, ...(pag.paginated ? { pagination: pag.paginated } : {}) });
   });
 
   app.post('/api/posts', async (req: Request, res: Response) => {
     const { authorId, content, mediaUrl, isVideo, filter, captionEffect, mediaEdit, location, song, songSegments } = req.body;
-    let author = db.users.find(u => u.uid === authorId && !u.deleted && !u.deactivated && !u.banned);
+    const authUser = requireSelfOrAdmin(req, res, String(authorId || ''));
+    if (!authUser) return;
+    const author = db.users.find(u => u.uid === authorId && !u.deleted && !u.deactivated && !u.banned);
     if (!author) {
-      if (authorId === 'user_admin_kpgraphics') {
-        author = initialDb.users[0];
-        db.users.unshift(author);
-        saveDb();
-      } else {
-        res.status(404).json({ error: 'Author account does not exist or has been removed.' });
-        return;
-      }
+      res.status(404).json({ error: 'Author account does not exist or has been removed.' });
+      return;
     }
 
     const normalizedSegments = normalizeSongTimelineSegmentsPayload(songSegments, 1800);
@@ -4046,6 +4450,9 @@ async function startServer() {
     const persistedMediaUrl = mediaUrl
       ? await persistAndNormalizeMediaUri(String(mediaUrl), 'post', !!isVideo)
       : null;
+    const resolvedPostIsVideo = persistedMediaUrl
+      ? (IMAGE_FILE_EXTS.has(path.extname(persistedMediaUrl.split('?')[0]).toLowerCase()) ? false : !!isVideo)
+      : false;
     const newPost: PostRecord = {
       id: 'post_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
       authorId,
@@ -4054,7 +4461,7 @@ async function startServer() {
       authorAvatar: author.avatar || DEFAULT_HUMAN_AVATAR,
       content: String(content || ''),
       mediaUrl: persistedMediaUrl,
-      isVideo: !!isVideo,
+      isVideo: resolvedPostIsVideo,
       filter: filter || 'none',
       captionEffect: captionEffect || 'classic',
       ...(normalizedEdit ? { mediaEdit: normalizedEdit } : {}),
@@ -4074,17 +4481,17 @@ async function startServer() {
   });
 
   app.put('/api/posts/:id', (req: Request, res: Response) => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     const { id } = req.params;
-    const { authorId, content, location, filter, captionEffect, mediaEdit, songSegments } = req.body;
+    const { content, location, filter, captionEffect, mediaEdit, songSegments } = req.body;
     const post = db.posts.find(p => p.id === id);
     if (!post) {
       res.status(404).json({ error: 'Post not found' });
       return;
     }
 
-    const caller = db.users.find(u => u.uid === authorId);
-    const isAdmin = caller?.role === 'admin';
-    if (post.authorId !== authorId && !isAdmin) {
+    if (post.authorId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'You can only edit your own posts' });
       return;
     }
@@ -4106,18 +4513,16 @@ async function startServer() {
   });
 
   app.delete('/api/posts/:id', (req: Request, res: Response) => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     const { id } = req.params;
-    const { authorId } = req.body;
     const post = db.posts.find(p => p.id === id);
     if (!post) {
       res.status(404).json({ error: 'Post not found' });
       return;
     }
 
-    const caller = db.users.find(u => u.uid === authorId);
-    const isAdmin = caller?.role === 'admin';
-
-    if (post.authorId !== authorId && !isAdmin) {
+    if (post.authorId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'You can only delete your own posts' });
       return;
     }
@@ -4131,6 +4536,9 @@ async function startServer() {
   app.post('/api/posts/:id/like', (req: Request, res: Response) => {
     const { id } = req.params;
     const { uid } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
+    const targetUid = String(uid || authUser.uid);
     const post = db.posts.find(p => p.id === id);
     if (!post) {
       res.status(404).json({ error: 'Post not found' });
@@ -4138,10 +4546,10 @@ async function startServer() {
     }
 
     post.likes = post.likes || [];
-    if (post.likes.includes(uid)) {
-      post.likes = post.likes.filter(x => x !== uid);
+    if (post.likes.includes(targetUid)) {
+      post.likes = post.likes.filter(x => x !== targetUid);
     } else {
-      post.likes.push(uid);
+      post.likes.push(targetUid);
     }
     saveDb();
 
@@ -4174,8 +4582,10 @@ async function startServer() {
   app.post('/api/posts/:id/comment', (req: Request, res: Response) => {
     const { id } = req.params;
     const { authorId, text } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(authorId || ''));
+    if (!authUser) return;
     const post = db.posts.find(p => p.id === id);
-    const author = db.users.find(u => u.uid === authorId && !u.deleted && !u.banned);
+    const author = db.users.find(u => u.uid === (authorId || authUser.uid) && !u.deleted && !u.banned);
 
     if (!post || !author) {
       res.status(404).json({ error: 'Post or author not found' });
@@ -4199,8 +4609,10 @@ async function startServer() {
   });
 
   app.put('/api/posts/:id/comment/:commentId', (req: Request, res: Response) => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     const { id, commentId } = req.params;
-    const { authorId, text } = req.body || {};
+    const { text } = req.body || {};
     const post = db.posts.find(p => p.id === id);
     if (!post) {
       res.status(404).json({ error: 'Post not found' });
@@ -4211,12 +4623,11 @@ async function startServer() {
       res.status(404).json({ error: 'Comment not found' });
       return;
     }
-    const viewer = db.users.find(u => u.uid === authorId && !u.deleted && !u.banned);
     const perm = canModifyComment({
       commentAuthorId: comment.authorId,
       postAuthorId: post.authorId,
-      viewerUid: viewer?.uid || authorId,
-      viewerRole: viewer?.role
+      viewerUid: authUser.uid,
+      viewerRole: authUser.role
     });
     if (!perm.canEdit) {
       res.status(403).json({ error: 'You can only edit your own comment' });
@@ -4234,8 +4645,9 @@ async function startServer() {
   });
 
   app.delete('/api/posts/:id/comment/:commentId', (req: Request, res: Response) => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     const { id, commentId } = req.params;
-    const uid = String(req.body?.uid || req.query?.uid || '').trim();
     const post = db.posts.find(p => p.id === id);
     if (!post) {
       res.status(404).json({ error: 'Post not found' });
@@ -4247,12 +4659,11 @@ async function startServer() {
       return;
     }
     const comment = post.comments[commentIdx];
-    const viewer = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     const perm = canModifyComment({
       commentAuthorId: comment.authorId,
       postAuthorId: post.authorId,
-      viewerUid: viewer?.uid || uid,
-      viewerRole: viewer?.role
+      viewerUid: authUser.uid,
+      viewerRole: authUser.role
     });
     if (!perm.canDelete) {
       res.status(403).json({ error: 'You do not have permission to delete this comment' });
@@ -4266,6 +4677,9 @@ async function startServer() {
   app.post('/api/posts/:id/share', (req: Request, res: Response) => {
     const { id } = req.params;
     const { uid } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || ''));
+    if (!authUser) return;
+    const targetUid = String(uid || authUser.uid);
     const post = db.posts.find(p => p.id === id);
     if (!post) {
       res.status(404).json({ error: 'Post not found' });
@@ -4273,8 +4687,8 @@ async function startServer() {
     }
 
     post.shares = post.shares || [];
-    if (uid && !post.shares.includes(uid)) {
-      post.shares.push(uid);
+    if (targetUid && !post.shares.includes(targetUid)) {
+      post.shares.push(targetUid);
       scheduleSaveDb(40);
     }
     res.json({ success: true, shares: post.shares });
@@ -4309,6 +4723,93 @@ async function startServer() {
     return Number.isFinite(single) ? single : 0;
   }
 
+  const IMAGE_FILE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']);
+
+  function detectImageExtFromBuffer(buffer: Buffer | null | undefined): string | null {
+    if (!buffer || buffer.length < 12) return null;
+    // JPEG: FF D8 FF
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'jpg';
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'png';
+    // GIF: GIF87a / GIF89a
+    if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x38) return 'gif';
+    // WebP: RIFF....WEBP
+    if (
+      buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46 &&
+      buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50
+    ) {
+      return 'webp';
+    }
+    return null;
+  }
+
+  function isDangerousActivePayload(buffer: Buffer | null | undefined, mimeType: string, filename: string): boolean {
+    const mimeLower = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    const extLower = path.extname(String(filename || '')).toLowerCase();
+    if (
+      mimeLower.includes('svg') ||
+      mimeLower.includes('html') ||
+      mimeLower.includes('javascript') ||
+      mimeLower.includes('ecmascript') ||
+      mimeLower.includes('xml') ||
+      mimeLower.includes('x-msdownload') ||
+      mimeLower.includes('x-executable') ||
+      ['.svg', '.html', '.htm', '.xhtml', '.js', '.mjs', '.php', '.exe', '.sh', '.bat', '.cmd', '.xml'].includes(extLower)
+    ) {
+      return true;
+    }
+    if (buffer && buffer.length > 0) {
+      // Binary executables: PE (MZ), ELF (\x7fELF), Shebang (#!)
+      if ((buffer[0] === 0x4d && buffer[1] === 0x5a) || (buffer[0] === 0x7f && buffer[1] === 0x45 && buffer[2] === 0x4c && buffer[3] === 0x46) || (buffer[0] === 0x23 && buffer[1] === 0x21)) {
+        return true;
+      }
+      const head = buffer.subarray(0, 512).toString('utf8').trimStart().toLowerCase();
+      if (head.startsWith('<svg') || head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('<script') || head.startsWith('<?xml') || head.startsWith('<?php')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function resolveSafeUploadedExt(
+    buffer: Buffer | null | undefined,
+    filename: string,
+    mimeType: string,
+    kind: string
+  ): string {
+    if (isDangerousActivePayload(buffer, mimeType, filename)) {
+      throw new Error('Unsupported or unsafe active file payload.');
+    }
+
+    // 1. Magic-byte detection ALWAYS wins (handles images, audio, and video containers)
+    const detected = detectMagicMediaType(buffer, kind === 'audio' ? 'audio' : kind === 'image' ? 'image' : undefined);
+    if (detected) return detected.ext;
+
+    // 2. Trust allowlisted explicit MIME type next
+    const mimeLower = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    if (mimeLower === 'image/jpeg' || mimeLower === 'image/jpg') return 'jpg';
+    if (mimeLower === 'image/png') return 'png';
+    if (mimeLower === 'image/webp') return 'webp';
+    if (mimeLower === 'image/gif') return 'gif';
+    if (mimeLower === 'image/avif') return 'avif';
+    if (mimeLower === 'audio/mpeg' || mimeLower === 'audio/mp3') return 'mp3';
+    if (mimeLower === 'audio/mp4' || mimeLower === 'audio/m4a' || mimeLower === 'audio/aac') return 'm4a';
+    if (mimeLower === 'audio/ogg') return 'ogg';
+    if (mimeLower === 'audio/wav') return 'wav';
+    if (mimeLower === 'video/webm') return 'webm';
+    if (mimeLower === 'video/quicktime') return 'mov';
+    if (mimeLower === 'video/x-matroska' || mimeLower === 'video/mkv') return 'mkv';
+    if (mimeLower === 'video/mp4') return 'mp4';
+
+    // 3. Strict allowlisted filename extension fallback
+    const extMatch = String(filename || '')
+      .toLowerCase()
+      .match(/\.(mp4|webm|mov|m4v|mkv|avi|3gp|mp3|m4a|ogg|wav|jpg|jpeg|png|webp|gif|avif)$/);
+    if (extMatch) return extMatch[1] === 'jpeg' ? 'jpg' : extMatch[1];
+
+    throw new Error('Unsupported media format.');
+  }
+
   /**
    * Normalize any uploaded video (gallery MP4/MOV/HEVC/HDR/VFR or camera WebM) into
    * a faststart, constant-30fps, yuv420p H.264/AAC MP4 so playback never freezes at ~2s or lags.
@@ -4318,7 +4819,7 @@ async function startServer() {
     safeName: string
   ): Promise<{ filename: string; targetPath: string; size: number }> {
     const ext = path.extname(safeName).toLowerCase();
-    if (!VIDEO_FILE_EXTS.has(ext) || !fs.existsSync(inputPath)) {
+    if (IMAGE_FILE_EXTS.has(ext) || !VIDEO_FILE_EXTS.has(ext) || !fs.existsSync(inputPath)) {
       const st = fs.existsSync(inputPath) ? fs.statSync(inputPath) : null;
       return { filename: safeName, targetPath: inputPath, size: st ? st.size : 0 };
     }
@@ -4326,6 +4827,22 @@ async function startServer() {
       const st = fs.statSync(inputPath);
       return { filename: safeName, targetPath: inputPath, size: st.size };
     }
+    // Guard against misnamed image files by checking magic bytes before invoking ffmpeg
+    try {
+      const fd = fs.openSync(inputPath, 'r');
+      const head = Buffer.alloc(16);
+      const readBytes = fs.readSync(fd, head, 0, 16, 0);
+      fs.closeSync(fd);
+      const sniffedImg = readBytes >= 12 ? detectImageExtFromBuffer(head) : null;
+      if (sniffedImg) {
+        const baseNoExt = safeName.replace(/\.[^.]+$/, '');
+        const imgName = `${baseNoExt}.${sniffedImg}`;
+        const imgPath = path.resolve(UPLOADS_DIR, imgName);
+        fs.renameSync(inputPath, imgPath);
+        const st = fs.statSync(imgPath);
+        return { filename: imgName, targetPath: imgPath, size: st.size };
+      }
+    } catch {}
 
     let mode: 'none' | 'remux_faststart' | 'transcode_h264' = ext === '.webm' || ext === '.mkv' || ext === '.avi'
       ? 'transcode_h264'
@@ -4438,29 +4955,35 @@ async function startServer() {
   function persistDataUriMediaToDisk(rawUrl: string, prefix = 'media'): string {
     const trimmed = String(rawUrl || '').trim();
     if (!trimmed.startsWith('data:')) return trimmed;
-    // Offload videos/audio and any large inline image (>200KB) onto UPLOADS_DIR so db.json stays fast and uncorrupted
+    // Offload videos/audio and inline images (>24KB) onto UPLOADS_DIR so db.json stays compact and fast
     const isMediaBlob = /^data:(video|audio)\//i.test(trimmed);
-    if (!isMediaBlob && trimmed.length < 220_000) return trimmed;
+    if (!isMediaBlob && trimmed.length < 24_000) return trimmed;
     const parsedUri = parseBase64DataUri(trimmed);
     if (!parsedUri) return trimmed;
     try {
       const mime = parsedUri.mimeType;
       const buffer = Buffer.from(parsedUri.base64Data, 'base64');
       if (!buffer || buffer.length === 0) return trimmed;
+      if (isDangerousActivePayload(buffer, mime, '')) return trimmed;
+      const detected = detectMagicMediaType(buffer, mime.startsWith('audio/') ? 'audio' : undefined);
       const ext =
-        mime.includes('webm') ? 'webm'
+        detected?.ext ||
+        (mime.includes('webm') ? 'webm'
         : mime.includes('mp4') ? (mime.startsWith('audio/') ? 'm4a' : 'mp4')
         : mime.includes('quicktime') ? 'mov'
         : mime.includes('ogg') ? 'ogg'
         : mime.includes('mpeg') ? 'mp3'
         : mime.includes('png') ? 'png'
         : mime.includes('webp') ? 'webp'
+        : mime.includes('gif') ? 'gif'
         : mime.includes('jpeg') || mime.includes('jpg') ? 'jpg'
         : mime.startsWith('video/') ? 'mp4'
         : mime.startsWith('audio/') ? 'mp3'
-        : 'bin';
+        : null);
+      if (!ext) return trimmed;
       const safeName = `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
-      const targetPath = path.resolve(UPLOADS_DIR, safeName);
+      const targetPath = resolveConfinedPath(UPLOADS_DIR, safeName);
+      if (!targetPath) return trimmed;
       fs.writeFileSync(targetPath, buffer);
       return `/api/uploads/${safeName}`;
     } catch (err) {
@@ -4477,8 +5000,8 @@ async function startServer() {
       const safeName = path.basename(saved);
       const ext = path.extname(safeName).toLowerCase();
       if ((expectVideo || VIDEO_FILE_EXTS.has(ext)) && !safeName.endsWith('_norm.mp4')) {
-        const targetPath = path.resolve(UPLOADS_DIR, safeName);
-        if (fs.existsSync(targetPath)) {
+        const targetPath = resolveConfinedPath(UPLOADS_DIR, safeName);
+        if (targetPath && fs.existsSync(targetPath)) {
           const normalized = await normalizeUploadedVideoFile(targetPath, safeName);
           return `/api/uploads/${normalized.filename}`;
         }
@@ -4489,6 +5012,8 @@ async function startServer() {
 
   // PERSISTENT VIDEO / IMAGE MEDIA UPLOAD FOR STORIES, REELS & POSTS
   app.post('/api/media/upload', async (req: Request, res: Response) => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     try {
       const { filename, mimeType, dataBase64, kind } = req.body || {};
       if (!dataBase64 || typeof dataBase64 !== 'string') {
@@ -4507,33 +5032,32 @@ async function startServer() {
         res.status(400).json({ error: 'Empty media file' });
         return;
       }
-      const resolveMediaExt = (filename: string, mimeType: string, kind: string) => {
-        const extMatch = String(filename || '').toLowerCase().match(/\.(mp4|webm|mov|m4v|mkv|avi|3gp|mp3|m4a|ogg|jpg|jpeg|png|webp)$/);
-        if (extMatch) return extMatch[1];
-        const mimeLower = String(mimeType || '').toLowerCase();
-        if (mimeLower.includes('webm')) return 'webm';
-        if (mimeLower.includes('quicktime')) return 'mov';
-        if (mimeLower.includes('matroska') || mimeLower.includes('mkv')) return 'mkv';
-        if (mimeLower.includes('mp4')) return mimeLower.startsWith('audio/') ? 'm4a' : 'mp4';
-        if (mimeLower.includes('ogg')) return 'ogg';
-        if (mimeLower.includes('mpeg')) return 'mp3';
-        if (mimeLower.includes('png')) return 'png';
-        if (mimeLower.includes('webp')) return 'webp';
-        if (mimeLower.includes('jpeg') || mimeLower.includes('jpg')) return 'jpg';
-        return kind === 'audio' ? 'mp3' : 'mp4';
-      };
-
-      const safeExt = resolveMediaExt(String(filename || ''), String(mimeType || ''), String(kind || 'media'));
+      const effectiveMime = parsedData?.mimeType || String(mimeType || '');
+      let safeExt = '';
+      try {
+        safeExt = resolveSafeUploadedExt(buffer, String(filename || ''), effectiveMime, String(kind || 'media'));
+      } catch (validationErr: any) {
+        res.status(400).json({ error: validationErr?.message || 'Unsupported media format.' });
+        return;
+      }
       const safePrefix = String(kind || 'media').replace(/[^a-z0-9_-]/gi, '').slice(0, 16) || 'media';
       const safeName = `${safePrefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${safeExt}`;
-      const targetPath = path.resolve(UPLOADS_DIR, safeName);
+      const targetPath = resolveConfinedPath(UPLOADS_DIR, safeName);
+      if (!targetPath) {
+        res.status(400).json({ error: 'Invalid upload path' });
+        return;
+      }
 
       fs.writeFileSync(targetPath, buffer);
-      const result = await normalizeUploadedVideoFile(targetPath, safeName);
+      const isImageUpload = IMAGE_FILE_EXTS.has(`.${safeExt}`);
+      const result = isImageUpload
+        ? { filename: safeName, targetPath, size: buffer.length }
+        : await normalizeUploadedVideoFile(targetPath, safeName);
       res.json({
         success: true,
         url: `/api/uploads/${result.filename}`,
         filename: result.filename,
+        isVideo: VIDEO_FILE_EXTS.has(path.extname(result.filename).toLowerCase()),
         size: result.size
       });
     } catch (err) {
@@ -4547,6 +5071,8 @@ async function startServer() {
     '/api/media/upload-raw',
     express.raw({ type: 'application/octet-stream', limit: '25mb' }),
     async (req: Request, res: Response) => {
+      const authUser = requireAuth(req, res);
+      if (!authUser) return;
       try {
         const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
         if (buffer.length === 0) {
@@ -4557,35 +5083,30 @@ async function startServer() {
         const mimeType = String(req.headers['x-mime-type'] || req.query.mimeType || 'video/mp4');
         const kind = String(req.headers['x-kind'] || req.query.kind || 'media');
 
-        const extMatch = filename.toLowerCase().match(/\.(mp4|webm|mov|m4v|mkv|avi|3gp|mp3|m4a|ogg|jpg|jpeg|png|webp)$/);
-        const mimeLower = mimeType.toLowerCase();
-        const safeExt = extMatch
-          ? extMatch[1]
-          : mimeLower.includes('webm')
-          ? 'webm'
-          : mimeLower.includes('quicktime')
-          ? 'mov'
-          : mimeLower.includes('matroska') || mimeLower.includes('mkv')
-          ? 'mkv'
-          : mimeLower.includes('ogg')
-          ? 'ogg'
-          : mimeLower.includes('png')
-          ? 'png'
-          : mimeLower.includes('webp')
-          ? 'webp'
-          : mimeLower.includes('jpeg') || mimeLower.includes('jpg')
-          ? 'jpg'
-          : 'mp4';
-
+        let safeExt = '';
+        try {
+          safeExt = resolveSafeUploadedExt(buffer, filename, mimeType, kind);
+        } catch (validationErr: any) {
+          res.status(400).json({ error: validationErr?.message || 'Unsupported media format.' });
+          return;
+        }
         const safePrefix = kind.replace(/[^a-z0-9_-]/gi, '').slice(0, 16) || 'media';
         const safeName = `${safePrefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${safeExt}`;
-        const targetPath = path.resolve(UPLOADS_DIR, safeName);
+        const targetPath = resolveConfinedPath(UPLOADS_DIR, safeName);
+        if (!targetPath) {
+          res.status(400).json({ error: 'Invalid upload path' });
+          return;
+        }
         fs.writeFileSync(targetPath, buffer);
-        const result = await normalizeUploadedVideoFile(targetPath, safeName);
+        const isImageUpload = IMAGE_FILE_EXTS.has(`.${safeExt}`);
+        const result = isImageUpload
+          ? { filename: safeName, targetPath, size: buffer.length }
+          : await normalizeUploadedVideoFile(targetPath, safeName);
         res.json({
           success: true,
           url: `/api/uploads/${result.filename}`,
           filename: result.filename,
+          isVideo: VIDEO_FILE_EXTS.has(path.extname(result.filename).toLowerCase()),
           size: result.size
         });
       } catch (err) {
@@ -4600,6 +5121,8 @@ async function startServer() {
     '/api/media/upload-chunk',
     express.raw({ type: 'application/octet-stream', limit: '20mb' }),
     async (req: Request, res: Response) => {
+      const authUser = requireAuth(req, res);
+      if (!authUser) return;
       try {
         const uploadId = String(req.query.uploadId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
         const chunkIndex = Number(req.query.chunkIndex);
@@ -4618,7 +5141,11 @@ async function startServer() {
           return;
         }
 
-        const chunkDir = path.resolve(UPLOADS_DIR, '_chunks', uploadId);
+        const chunkDir = resolveConfinedPath(path.resolve(UPLOADS_DIR, '_chunks'), uploadId);
+        if (!chunkDir) {
+          res.status(400).json({ error: 'Invalid uploadId' });
+          return;
+        }
         fs.mkdirSync(chunkDir, { recursive: true });
         fs.writeFileSync(path.resolve(chunkDir, `chunk_${chunkIndex}.part`), buffer);
 
@@ -4635,21 +5162,23 @@ async function startServer() {
           }
         }
 
-        const extMatch = filename.toLowerCase().match(/\.(mp4|webm|mov|m4v|mkv|avi|3gp|mp3|m4a|ogg|jpg|jpeg|png|webp)$/);
-        const mimeLower = mimeType.toLowerCase();
-        const safeExt = extMatch
-          ? extMatch[1]
-          : mimeLower.includes('webm')
-          ? 'webm'
-          : mimeLower.includes('quicktime')
-          ? 'mov'
-          : mimeLower.includes('matroska') || mimeLower.includes('mkv')
-          ? 'mkv'
-          : 'mp4';
+        const firstPartBuf = fs.readFileSync(path.resolve(chunkDir, 'chunk_0.part')).subarray(0, 512);
+        let safeExt = '';
+        try {
+          safeExt = resolveSafeUploadedExt(firstPartBuf, filename, mimeType, kind);
+        } catch (validationErr: any) {
+          try { fs.rmSync(chunkDir, { recursive: true, force: true }); } catch {}
+          res.status(400).json({ error: validationErr?.message || 'Unsupported media format.' });
+          return;
+        }
 
         const safePrefix = kind.replace(/[^a-z0-9_-]/gi, '').slice(0, 16) || 'media';
         const safeName = `${safePrefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${safeExt}`;
-        const targetPath = path.resolve(UPLOADS_DIR, safeName);
+        const targetPath = resolveConfinedPath(UPLOADS_DIR, safeName);
+        if (!targetPath) {
+          res.status(400).json({ error: 'Invalid upload path' });
+          return;
+        }
 
         const fd = fs.openSync(targetPath, 'w');
         try {
@@ -4666,11 +5195,15 @@ async function startServer() {
           fs.rmSync(chunkDir, { recursive: true, force: true });
         } catch {}
 
-        const result = await normalizeUploadedVideoFile(targetPath, safeName);
+        const isImageUpload = IMAGE_FILE_EXTS.has(`.${safeExt}`);
+        const result = isImageUpload
+          ? { filename: safeName, targetPath, size: fs.statSync(targetPath).size }
+          : await normalizeUploadedVideoFile(targetPath, safeName);
         res.json({
           success: true,
           url: `/api/uploads/${result.filename}`,
           filename: result.filename,
+          isVideo: VIDEO_FILE_EXTS.has(path.extname(result.filename).toLowerCase()),
           size: result.size
         });
       } catch (err) {
@@ -4682,6 +5215,8 @@ async function startServer() {
 
   // PERSISTENT FULL SONG AUDIO UPLOAD & STREAMING
   app.post('/api/music/upload', (req: Request, res: Response) => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     try {
       const { filename, mimeType, dataBase64, duration } = req.body || {};
       if (!dataBase64 || typeof dataBase64 !== 'string') {
@@ -4705,16 +5240,19 @@ async function startServer() {
         return;
       }
 
-      const extMatch = String(filename || '').toLowerCase().match(/\.(mp3|m4a|aac|wav|ogg|webm)$/);
-      const mimeExt =
-        /mp4|m4a/i.test(String(mimeType || '')) ? 'm4a'
-        : /wav/i.test(String(mimeType || '')) ? 'wav'
-        : /ogg/i.test(String(mimeType || '')) ? 'ogg'
-        : /webm/i.test(String(mimeType || '')) ? 'webm'
-        : 'mp3';
-      const safeExt = extMatch ? extMatch[1] : mimeExt;
+      let safeExt = '';
+      try {
+        safeExt = resolveSafeUploadedExt(buffer, String(filename || ''), String(parsedMusic?.mimeType || mimeType || ''), 'audio');
+      } catch (validationErr: any) {
+        res.status(400).json({ error: validationErr?.message || 'Unsupported audio format.' });
+        return;
+      }
       const safeName = `music_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${safeExt}`;
-      const targetPath = path.resolve(UPLOADS_DIR, safeName);
+      const targetPath = resolveConfinedPath(UPLOADS_DIR, safeName);
+      if (!targetPath) {
+        res.status(400).json({ error: 'Invalid upload path' });
+        return;
+      }
 
       fs.writeFileSync(targetPath, buffer);
       res.json({
@@ -4736,8 +5274,8 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid filename' });
       return;
     }
-    const targetPath = path.resolve(UPLOADS_DIR, safeName);
-    if (!fs.existsSync(targetPath)) {
+    const targetPath = resolveConfinedPath(UPLOADS_DIR, safeName);
+    if (!targetPath || !fs.existsSync(targetPath)) {
       res.status(404).json({ error: 'Uploaded media file not found' });
       return;
     }
@@ -4759,10 +5297,16 @@ async function startServer() {
       '.jpeg': 'image/jpeg',
       '.png': 'image/png',
       '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.avif': 'image/avif',
     };
     if (mimeMap[ext]) {
       res.setHeader('Content-Type', mimeMap[ext]);
+    } else {
+      res.setHeader('Content-Type', 'application/octet-stream');
     }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'public, max-age=86400');
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -4931,8 +5475,8 @@ async function startServer() {
 
   const serializeCatalogTrack = (t: ServerCatalogTrack) => ({
     id: t.id,
-    title: t.title,
-    artist: t.artist,
+    title: sanitizeDisplaySongTitle(t.title),
+    artist: stripProviderMentions(t.artist) || t.artist,
     genre: t.genre,
     cover: t.cover,
     url: t.url,
@@ -4956,9 +5500,10 @@ async function startServer() {
 
     for (let i = 0; i < sourceList.length; i++) {
       const track = sourceList[i];
+      if (!isSingleMusicTrack(track)) continue;
       if (genre && genre !== 'all') {
         if (genre === 'hollywood') {
-          if (track.genre !== 'hollywood' && track.genre !== 'english') continue;
+          if ((track.genre !== 'hollywood' && track.genre !== 'english') || !isLikelyHollywoodTrack(track)) continue;
         } else if (genre === 'phonk') {
           if (track.genre !== 'phonk' && !/phonk(?!.*phoonk)|aura\s*farming|montagem/i.test(track._hay || '')) continue;
         } else if (genre === 'sufi') {
@@ -5187,24 +5732,59 @@ async function startServer() {
       const liveBuckets = await Promise.all(livePromises);
       for (const b of liveBuckets) {
         for (const item of b) {
+          if (!isSingleMusicTrack(item)) continue;
           if (genre === 'hollywood' && !isLikelyHollywoodTrack(item)) continue;
-          if (!seenIds.has(item.id)) {
-            seenIds.add(item.id);
-            liveExtras.push(item);
+          const cleanItem = {
+            ...item,
+            title: sanitizeDisplaySongTitle(item.title),
+            artist: stripProviderMentions(item.artist) || item.artist
+          };
+          if (!seenIds.has(cleanItem.id)) {
+            seenIds.add(cleanItem.id);
+            liveExtras.push(cleanItem);
           }
         }
       }
     } catch {}
 
+    const singleCandidatePool = candidatePool.filter(isSingleMusicTrack).map(serializeCatalogTrack);
     const ranked = rankMusifyTracksByArtists(
-      [...liveExtras, ...candidatePool.map(serializeCatalogTrack)],
+      [...liveExtras, ...singleCandidatePool],
       favoriteArtists,
       likedIds
-    ).slice(0, limit);
+    )
+      .filter(isSingleMusicTrack)
+      .slice(0, limit);
+
+    // Guarantee clean dedicated Bollywood & Hollywood showcase slices for Nova Musify sections,
+    // putting live curated single hits first and deduplicating across sources.
+    const combinedPools = [...liveExtras, ...ranked, ...cat.showcase.map(serializeCatalogTrack)];
+    const buildDedicatedPool = (predicate: (t: any) => boolean) => {
+      const result: any[] = [];
+      const seenPoolIds = new Set<string>();
+      const seenPoolKeys = new Set<string>();
+      for (const item of combinedPools) {
+        if (!predicate(item) || !isSingleMusicTrack(item)) continue;
+        const cleanTitle = sanitizeDisplaySongTitle(item.title);
+        const key = `${cleanTitle.toLowerCase()}::${String(item.artist || '').split(',')[0].trim().toLowerCase()}`;
+        if (seenPoolIds.has(item.id) || seenPoolKeys.has(key)) continue;
+        seenPoolIds.add(item.id);
+        seenPoolKeys.add(key);
+        result.push({
+          ...item,
+          title: cleanTitle,
+          artist: stripProviderMentions(item.artist) || item.artist
+        });
+        if (result.length >= 24) break;
+      }
+      return result;
+    };
+    const bollywoodPool = buildDedicatedPool((t) => t.genre === 'bollywood' || t.genre === 'punjabi' || t.genre === 'hindi');
+    const hollywoodPool = buildDedicatedPool((t) => (t.genre === 'hollywood' || t.genre === 'english') && isLikelyHollywoodTrack(t));
 
     const artistMixes = favoriteArtists.slice(0, 8).map((artistName) => {
       const lower = artistName.toLowerCase();
-      const mixTracks = [...liveExtras, ...candidatePool.map(serializeCatalogTrack)]
+      const mixTracks = [...liveExtras, ...singleCandidatePool]
         .filter((t) => String(t.artist || '').toLowerCase().includes(lower))
         .slice(0, 20);
       return {
@@ -5217,6 +5797,8 @@ async function startServer() {
 
     res.json({
       tracks: ranked,
+      bollywoodTracks: bollywoodPool,
+      hollywoodTracks: hollywoodPool,
       artistMixes,
       totalCatalog: cat.tracks.length
     });
@@ -5229,6 +5811,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     const profile = (db.musifyProfiles && db.musifyProfiles[uid]) || {
       favoriteArtists: [],
       likedTrackIds: [],
@@ -5247,6 +5830,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     if (!db.musifyProfiles || Array.isArray(db.musifyProfiles)) {
       db.musifyProfiles = {};
     }
@@ -5286,6 +5870,120 @@ async function startServer() {
     res.json({ success: true, profile: next });
   });
 
+  // 24-HOUR PROFILE THOUGHT NOTES (Server-persisted + real-time WebSocket sync across devices)
+  const buildActiveNotesMapForViewer = (viewerUid: string): Record<string, ProfileNoteRecord> => {
+    db.notes = db.notes && !Array.isArray(db.notes) ? db.notes : {};
+    const now = Date.now();
+    const viewer = viewerUid ? db.users.find((u) => u.uid === viewerUid) : undefined;
+    const active: Record<string, ProfileNoteRecord> = {};
+    let pruned = false;
+
+    for (const [noteUid, note] of Object.entries(db.notes)) {
+      if (!note || !note.text || typeof note.expiresAt !== 'number' || note.expiresAt <= now) {
+        delete db.notes[noteUid];
+        pruned = true;
+        continue;
+      }
+      const author = db.users.find((u) => u.uid === noteUid && !u.deleted && !u.banned && !u.deactivated);
+      if (!author) continue;
+      if (viewer && isBlockedBetween(viewer, author)) continue;
+      if (author.isPrivate && noteUid !== viewerUid && !isUserAdmin(viewer)) {
+        const follows = (author.followers || []).includes(viewerUid);
+        if (!follows) continue;
+      }
+      active[noteUid] = note;
+    }
+
+    if (pruned) scheduleSaveDb(400);
+    return active;
+  };
+
+  app.get('/api/notes', (req: Request, res: Response) => {
+    const authCtx = getAuthContext(req);
+    const viewerUid = !('error' in authCtx) ? authCtx.user.uid : '';
+    const notes = buildActiveNotesMapForViewer(viewerUid);
+    res.json({ success: true, notes });
+  });
+
+  app.post('/api/notes', (req: Request, res: Response) => {
+    const bodyUid = String(req.body?.uid || '').trim();
+    const authUser = requireSelfOrAdmin(req, res, bodyUid || '');
+    if (!authUser) return;
+    const targetUid = bodyUid || authUser.uid;
+    const targetUser = db.users.find((u) => u.uid === targetUid && !u.deleted && !u.banned);
+    if (!targetUser) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const rawText = String(req.body?.text || '').trim().slice(0, 60);
+    const rawMood = String(req.body?.moodEmoji || '✨').trim().slice(0, 4) || '✨';
+    const rawTrack = req.body?.musicTrack && typeof req.body.musicTrack === 'object' ? req.body.musicTrack : null;
+    const cleanTrack =
+      rawTrack && rawTrack.title && rawTrack.url
+        ? {
+            id: String(rawTrack.id || `note_track_${Date.now()}`).slice(0, 120),
+            title: String(rawTrack.title).trim().slice(0, 80),
+            artist: String(rawTrack.artist || 'Artist').trim().slice(0, 60),
+            url: String(rawTrack.url).trim().slice(0, 1200),
+            cover: rawTrack.cover ? String(rawTrack.cover).trim().slice(0, 1200) : undefined,
+            duration:
+              typeof rawTrack.duration === 'number' && Number.isFinite(rawTrack.duration)
+                ? Math.max(5, Math.floor(rawTrack.duration))
+                : undefined,
+            isFullSong: Boolean(rawTrack.isFullSong)
+          }
+        : undefined;
+
+    const noteText = rawText || (cleanTrack ? `Listening to ${cleanTrack.title}`.slice(0, 60) : '');
+    if (!noteText) {
+      res.status(400).json({ error: 'Note text or music track is required.' });
+      return;
+    }
+
+    const rawMusicLabel = typeof req.body?.musicLabel === 'string' ? req.body.musicLabel.trim().slice(0, 64) : '';
+    const resolvedLabel = rawMusicLabel || (cleanTrack ? `${cleanTrack.title} — ${cleanTrack.artist}`.slice(0, 64) : undefined);
+    const now = Date.now();
+    const note: ProfileNoteRecord = {
+      uid: targetUid,
+      text: noteText,
+      moodEmoji: rawMood,
+      ...(resolvedLabel ? { musicLabel: resolvedLabel } : {}),
+      ...(cleanTrack ? { musicTrack: cleanTrack } : {}),
+      updatedAt: now,
+      expiresAt: now + 24 * 60 * 60 * 1000
+    };
+
+    db.notes = db.notes && !Array.isArray(db.notes) ? db.notes : {};
+    db.notes[targetUid] = note;
+    saveDb();
+
+    for (const [connectedUid] of wsClients) {
+      const cu = db.users.find((u) => u.uid === connectedUid);
+      if (cu && !isBlockedBetween(cu, targetUser)) {
+        pushToUser(connectedUid, { type: 'notes:updated', uid: targetUid, note });
+      }
+    }
+
+    res.json({ success: true, note, notes: buildActiveNotesMapForViewer(authUser.uid) });
+  });
+
+  app.delete('/api/notes/:uid', (req: Request, res: Response) => {
+    const uid = String(req.params.uid || '').trim();
+    const authUser = requireSelfOrAdmin(req, res, uid);
+    if (!authUser) return;
+
+    db.notes = db.notes && !Array.isArray(db.notes) ? db.notes : {};
+    delete db.notes[uid];
+    saveDb();
+
+    for (const [connectedUid] of wsClients) {
+      pushToUser(connectedUid, { type: 'notes:updated', uid, note: null });
+    }
+
+    res.json({ success: true, notes: buildActiveNotesMapForViewer(authUser.uid) });
+  });
+
   // LIVE FULL-LENGTH MUSIC SEARCH (Unlimited multi-page JioSaavn Bollywood+Hollywood + SoundCloud + Audius + iTunes US/IN)
   app.get('/api/music/search', async (req: Request, res: Response) => {
     const q = String(req.query.q || '').trim();
@@ -5304,38 +6002,66 @@ async function startServer() {
 
     const seenKeys = new Set<string>();
     const tracks: any[] = [];
+    const pushTrack = (item: any) => {
+      if (!item || !item.title || !isSingleMusicTrack(item)) return;
+      const cleanTitle = sanitizeDisplaySongTitle(String(item.title));
+      const cleanArtist = stripProviderMentions(String(item.artist || '')) || String(item.artist || 'Artist');
+      const key = `${cleanTitle.toLowerCase()}__${cleanArtist.toLowerCase()}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      tracks.push({ ...item, title: cleanTitle, artist: cleanArtist });
+    };
 
-    // 0. Instant matches from local verified catalog on page 1
+    // 0. Fetch FULL live streaming library FIRST (max 40 tracks per search + multi-page support)
+    //    so EVERY song users search appears immediately right at the top for Stories/Reels/Posts
+    try {
+      const normQ = normalizeMusicSearchQuery(q);
+      const liveQuery = page === 1 ? q : `${q} ${page === 2 ? 'official song' : page === 3 ? 'remix slowed' : 'audio'}`;
+      const [silentSongs, pageSongs1, pageSongs2] = await Promise.all([
+        searchSilentMusicCatalog(liveQuery, 40, { gl: 'IN' }),
+        searchJioSaavnDirectSongs(q, 35, page),
+        page === 1 ? searchJioSaavnDirectSongs(q, 30, 2) : Promise.resolve([])
+      ]);
+      // Prioritize exact live streaming matches first
+      const qLower = normQ.toLowerCase();
+      const qTokens = qLower.split(/\s+/).filter(Boolean);
+      const scoreTrackRelevance = (t: any): number => {
+        const titleL = String(t.title || '').toLowerCase();
+        const artistL = String(t.artist || '').toLowerCase();
+        const hay = `${titleL} ${artistL}`;
+        let score = 0;
+        if (titleL === qLower) score += 100;
+        else if (titleL.startsWith(qLower)) score += 60;
+        else if (new RegExp(`\\b${qLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(titleL)) score += 45;
+        else if (titleL.includes(qLower)) score += 25;
+        if (qTokens.every((tok) => hay.includes(tok))) score += 20;
+        if (String(t.id || '').startsWith('nm_')) score += 12;
+        return score;
+      };
+
+      const livePool = [...silentSongs, ...pageSongs1, ...pageSongs2];
+      livePool.sort((a, b) => scoreTrackRelevance(b) - scoreTrackRelevance(a));
+      for (const normalized of livePool) {
+        pushTrack(normalized);
+      }
+    } catch {}
+
+    // 1. Add verified local catalog matches AFTER live hits (strictly word-boundary matched so "aura" doesn't flood "Gaurav")
     if (page === 1) {
       try {
         const normQ = normalizeMusicSearchQuery(q);
         const cat = loadExpandedMusicCatalog();
+        const qWordRe = new RegExp(`\\b${normQ.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i');
+        let addedLocal = 0;
         for (const t of cat.showcase) {
-          if (tracks.length >= 45) break;
-          if (matchesMusicSearchQuery(t, normQ)) {
-            const key = `${t.title.toLowerCase()}__${t.artist.toLowerCase()}`;
-            if (seenKeys.has(key)) continue;
-            seenKeys.add(key);
-            tracks.push(serializeCatalogTrack(t));
+          if (addedLocal >= 25) break;
+          if (qWordRe.test(`${t.title} ${t.artist}`) || (normQ.length >= 5 && matchesMusicSearchQuery(t, normQ))) {
+            pushTrack(serializeCatalogTrack(t));
+            addedLocal++;
           }
         }
       } catch {}
     }
-
-    // 1. Primary: Silent multi-catalog search + direct full-length songs (100M+ Bollywood & Hollywood reach)
-    try {
-      const [silentSongs, pageSongs1, pageSongs2] = await Promise.all([
-        page === 1 ? searchSilentMusicCatalog(q, 20) : Promise.resolve([]),
-        searchJioSaavnDirectSongs(q, 35, page),
-        page === 1 ? searchJioSaavnDirectSongs(q, 30, 2) : Promise.resolve([])
-      ]);
-      for (const normalized of [...pageSongs1, ...silentSongs, ...pageSongs2]) {
-        const key = `${normalized.title.toLowerCase()}__${normalized.artist.toLowerCase()}`;
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
-        tracks.push(normalized);
-      }
-    } catch {}
 
     // 2. Secondary full-song catalog via saavn.sumit.co mirror if < 15 on page 1
     if (page === 1 && tracks.length < 15) {
@@ -5472,8 +6198,9 @@ async function startServer() {
 
   // STORIES ENDPOINTS
   app.get('/api/stories', (req: Request, res: Response) => {
-    const viewerUid = String(req.query.viewerUid || '');
-    const viewer = db.users.find(u => u.uid === viewerUid);
+    const authCtx = getAuthContext(req);
+    const viewer = !('error' in authCtx) ? authCtx.user : undefined;
+    const viewerUid = viewer?.uid || '';
     const viewerFollowing = viewer ? (viewer.following || []) : [];
 
     const now = Date.now();
@@ -5495,16 +6222,13 @@ async function startServer() {
 
   app.post('/api/stories', async (req: Request, res: Response) => {
     const { authorId, mediaUrl, isVideo, filter, captionEffect, mediaEdit, audience, caption, song, songSegments, durationSec } = req.body;
-    let author = db.users.find(u => u.uid === authorId && !u.deleted && !u.banned);
+    const authUser = requireSelfOrAdmin(req, res, String(authorId || '').trim());
+    if (!authUser) return;
+    const resolvedAuthorId = String(authorId || authUser.uid).trim();
+    const author = db.users.find(u => u.uid === resolvedAuthorId && !u.deleted && !u.banned);
     if (!author) {
-      if (authorId === 'user_admin_kpgraphics') {
-        author = initialDb.users[0];
-        db.users.unshift(author);
-        saveDb();
-      } else {
-        res.status(404).json({ error: 'Author account does not exist or has been removed.' });
-        return;
-      }
+      res.status(404).json({ error: 'Author account does not exist or has been removed.' });
+      return;
     }
 
     const normalizedSegments = normalizeSongTimelineSegmentsPayload(songSegments, 1800);
@@ -5519,14 +6243,17 @@ async function startServer() {
       : Number(durationSec) || undefined;
     const normalizedEdit = normalizeMediaEditConfig(mediaEdit);
     const persistedMediaUrl = await persistAndNormalizeMediaUri(String(mediaUrl || ''), 'story', !!isVideo);
+    const resolvedStoryIsVideo = IMAGE_FILE_EXTS.has(path.extname(persistedMediaUrl.split('?')[0]).toLowerCase())
+      ? false
+      : !!isVideo;
     const newStory: StoryRecord = {
       id: 'story_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-      authorId,
+      authorId: resolvedAuthorId,
       authorName: author.fullName,
       authorUsername: author.username,
       authorAvatar: author.avatar || DEFAULT_HUMAN_AVATAR,
       mediaUrl: persistedMediaUrl,
-      isVideo: !!isVideo,
+      isVideo: resolvedStoryIsVideo,
       filter: filter || 'none',
       captionEffect: captionEffect || 'classic',
       ...(normalizedEdit ? { mediaEdit: normalizedEdit } : {}),
@@ -5547,17 +6274,16 @@ async function startServer() {
   // EDIT STORY (Caption, Audience, Filter & Media Studio Edits)
   app.put('/api/stories/:id', (req: Request, res: Response) => {
     const { id } = req.params;
-    const { authorId, caption, audience, filter, captionEffect, mediaEdit, songSegments } = req.body;
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
+    const { caption, audience, filter, captionEffect, mediaEdit, songSegments } = req.body;
     const story = db.stories.find(s => s.id === id);
     if (!story) {
       res.status(404).json({ error: 'Story not found' });
       return;
     }
 
-    const caller = db.users.find(u => u.uid === authorId);
-    const isAdmin = caller?.role === 'admin';
-
-    if (story.authorId !== authorId && !isAdmin) {
+    if (story.authorId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'You can only edit your own stories' });
       return;
     }
@@ -5579,17 +6305,15 @@ async function startServer() {
 
   app.delete('/api/stories/:id', (req: Request, res: Response) => {
     const { id } = req.params;
-    const { authorId } = req.body;
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     const story = db.stories.find(s => s.id === id);
     if (!story) {
       res.status(404).json({ error: 'Story not found' });
       return;
     }
 
-    const caller = db.users.find(u => u.uid === authorId);
-    const isAdmin = caller?.role === 'admin';
-
-    if (story.authorId !== authorId && !isAdmin) {
+    if (story.authorId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'You can only delete your own stories' });
       return;
     }
@@ -5604,6 +6328,9 @@ async function startServer() {
   app.post('/api/stories/:id/view', (req: Request, res: Response) => {
     const { id } = req.params;
     const { viewerId, viewerName, viewerUsername, viewerAvatar, durationSeconds } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(viewerId || '').trim());
+    if (!authUser) return;
+    const resolvedViewerId = String(viewerId || authUser.uid).trim();
     const story = db.stories.find(s => s.id === id);
     if (!story) {
       res.status(404).json({ error: 'Story not found' });
@@ -5612,21 +6339,21 @@ async function startServer() {
 
     const updated = upsertContentViewerRecord(
       story.viewers,
-      { viewerId, viewerName, viewerUsername, viewerAvatar, durationSeconds, defaultAvatar: DEFAULT_HUMAN_AVATAR },
+      { viewerId: resolvedViewerId, viewerName: viewerName || authUser.fullName, viewerUsername: viewerUsername || authUser.username, viewerAvatar: viewerAvatar || authUser.avatar, durationSeconds, defaultAvatar: DEFAULT_HUMAN_AVATAR },
       story.authorId,
       { defaultDuration: 5 }
     );
     story.viewers = updated.viewers;
     if (updated.changed) scheduleSaveDb();
 
-    const isStoryOwner = canViewViewerIdentities(story.authorId, viewerId);
+    const isStoryOwner = canViewViewerIdentities(story.authorId, resolvedViewerId);
     res.json({
       success: true,
       viewersCount: isStoryOwner ? story.viewers.length : undefined,
       totalViewsCount: isStoryOwner ? story.viewers.reduce((sum, v) => sum + (v.viewCount || 1), 0) : undefined,
       downloadsCount: (story.downloads || []).length,
       viewers: isStoryOwner ? story.viewers : [],
-      downloads: canViewDownloadsList(story.authorId, viewerId) ? (story.downloads || []) : []
+      downloads: canViewDownloadsList(story.authorId, resolvedViewerId) ? (story.downloads || []) : []
     });
   });
 
@@ -5634,12 +6361,14 @@ async function startServer() {
   app.post('/api/stories/:id/react', (req: Request, res: Response) => {
     const { id } = req.params;
     const { uid, fullName, username, avatar, emoji } = req.body || {};
+    const authUser = requireSelfOrAdmin(req, res, String(uid || '').trim());
+    if (!authUser) return;
     const story = db.stories.find(s => s.id === id);
     if (!story) {
       res.status(404).json({ error: 'Story not found' });
       return;
     }
-    const cleanUid = String(uid || '').trim();
+    const cleanUid = String(uid || authUser.uid).trim();
     const cleanEmoji = String(emoji || '').trim();
     if (!cleanUid || !cleanEmoji) {
       res.status(400).json({ error: 'uid and emoji are required' });
@@ -5648,9 +6377,9 @@ async function startServer() {
 
     const updated = upsertStoryReaction(story.reactions, {
       uid: cleanUid,
-      fullName: String(fullName || 'NOVA Member'),
-      username: String(username || 'member'),
-      avatar: String(avatar || DEFAULT_HUMAN_AVATAR),
+      fullName: String(fullName || authUser.fullName || 'NOVA Member'),
+      username: String(username || authUser.username || 'member'),
+      avatar: String(avatar || authUser.avatar || DEFAULT_HUMAN_AVATAR),
       emoji: cleanEmoji
     });
     story.reactions = updated.reactions;
@@ -5676,6 +6405,9 @@ async function startServer() {
   app.post('/api/posts/:id/view', (req: Request, res: Response) => {
     const { id } = req.params;
     const { viewerId, viewerName, viewerUsername, viewerAvatar, durationSeconds } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(viewerId || '').trim());
+    if (!authUser) return;
+    const resolvedViewerId = String(viewerId || authUser.uid).trim();
     const post = db.posts.find(p => p.id === id);
     if (!post) {
       res.status(404).json({ error: 'Post not found' });
@@ -5684,7 +6416,7 @@ async function startServer() {
 
     const updated = upsertContentViewerRecord(
       post.viewers,
-      { viewerId, viewerName, viewerUsername, viewerAvatar, durationSeconds, defaultAvatar: DEFAULT_HUMAN_AVATAR },
+      { viewerId: resolvedViewerId, viewerName: viewerName || authUser.fullName, viewerUsername: viewerUsername || authUser.username, viewerAvatar: viewerAvatar || authUser.avatar, durationSeconds, defaultAvatar: DEFAULT_HUMAN_AVATAR },
       post.authorId,
       { defaultDuration: 4 }
     );
@@ -5695,7 +6427,7 @@ async function startServer() {
       success: true,
       viewersCount: post.viewers.length,
       totalViewsCount: post.viewers.reduce((sum, v) => sum + (v.viewCount || 1), 0),
-      viewers: canViewViewerIdentities(post.authorId, viewerId) ? post.viewers : []
+      viewers: canViewViewerIdentities(post.authorId, resolvedViewerId) ? post.viewers : []
     });
   });
 
@@ -5703,6 +6435,9 @@ async function startServer() {
   app.post('/api/stories/:id/download', (req: Request, res: Response) => {
     const { id } = req.params;
     const { uid, fullName, username, avatar } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || '').trim());
+    if (!authUser) return;
+    const resolvedUid = String(uid || authUser.uid).trim();
     const story = db.stories.find(s => s.id === id);
     if (!story) {
       res.status(404).json({ error: 'Story not found' });
@@ -5710,12 +6445,12 @@ async function startServer() {
     }
 
     story.downloads = story.downloads || [];
-    if (uid && !story.downloads.some(d => d.uid === uid)) {
+    if (resolvedUid && !story.downloads.some(d => d.uid === resolvedUid)) {
       story.downloads.push({
-        uid,
-        fullName: fullName || 'NOVA Member',
-        username: username || 'member',
-        avatar: avatar || DEFAULT_HUMAN_AVATAR,
+        uid: resolvedUid,
+        fullName: fullName || authUser.fullName || 'NOVA Member',
+        username: username || authUser.username || 'member',
+        avatar: avatar || authUser.avatar || DEFAULT_HUMAN_AVATAR,
         downloadedAt: Date.now()
       });
       saveDb();
@@ -5724,12 +6459,15 @@ async function startServer() {
     res.json({
       success: true,
       downloadsCount: story.downloads.length,
-      downloads: canViewDownloadsList(story.authorId, uid) ? story.downloads : []
+      downloads: canViewDownloadsList(story.authorId, resolvedUid) ? story.downloads : []
     });
   });
 
   // MESSAGES ENDPOINTS
   app.get('/api/messages', (req: Request, res: Response) => {
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
+
     const user1 = String(req.query.user1 || '');
     const user2 = String(req.query.user2 || '');
     if (!user1 || !user2) {
@@ -5737,8 +6475,14 @@ async function startServer() {
       return;
     }
 
+    const callerIsAdmin = isUserAdmin(authUser);
+    if (authUser.uid !== user1 && authUser.uid !== user2 && !callerIsAdmin) {
+      res.status(403).json({ error: 'Forbidden: You can only read your own conversations.' });
+      return;
+    }
+
     const u1 = db.users.find(u => u.uid === user1);
-    const isAdminInspection = req.query.isAdmin === 'true' && (u1?.role === 'admin' || user1 === 'user_admin_kpgraphics');
+    const isAdminInspection = req.query.isAdmin === 'true' && callerIsAdmin;
     const clearedAt = u1?.clearedChats?.[user2];
     const autoDeleteDays = u1?.chatHistoryControl?.autoDeleteDays || 0;
     const now = Date.now();
@@ -5763,7 +6507,7 @@ async function startServer() {
             })
       )
       .map(m => {
-        if (m.receiverId === user1) {
+        if (m.receiverId === user1 && authUser.uid === user1) {
           if (!m.deliveredAt) {
             m.deliveredAt = readAtNow;
           }
@@ -5813,7 +6557,11 @@ async function startServer() {
       }
     }
 
-    res.json({ messages: msgs });
+    const paginated = applyOptionalPagination(msgs, req);
+    res.json({
+      messages: paginated.items,
+      ...(paginated.paginated ? { pagination: paginated.paginated } : {})
+    });
   });
 
   app.post('/api/messages/read', (req: Request, res: Response) => {
@@ -5822,6 +6570,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid and otherUid are required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, String(uid).trim())) return;
     const chatId = [uid, otherUid].sort().join('_');
     const readAtNow = Date.now();
     const newlyReadIds: string[] = [];
@@ -5857,18 +6606,14 @@ async function startServer() {
       res.status(400).json({ error: 'Sender and receiver are required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, String(senderId).trim())) return;
 
     if ((db.purgedUids || []).includes(senderId) || (db.purgedUids || []).includes(receiverId)) {
       res.status(404).json({ error: 'Recipient or sender account no longer exists.' });
       return;
     }
 
-    let sender = db.users.find(u => u.uid === senderId && !u.deleted && !u.banned);
-    if (!sender && senderId === 'user_admin_kpgraphics') {
-      sender = initialDb.users[0];
-      db.users.unshift(sender);
-      saveDb();
-    }
+    const sender = db.users.find(u => u.uid === senderId && !u.deleted && !u.banned);
     const receiver = db.users.find(u => u.uid === receiverId && !u.deleted && !u.banned);
 
     if (!sender) {
@@ -5946,9 +6691,15 @@ async function startServer() {
       res.status(400).json({ error: 'uid and emoji are required' });
       return;
     }
+    const authUser = requireSelfOrAdmin(req, res, uid);
+    if (!authUser) return;
     const msg = db.messages.find(m => m.id === id);
     if (!msg) {
       res.status(404).json({ error: 'Message not found' });
+      return;
+    }
+    if (msg.senderId !== uid && msg.receiverId !== uid && !isUserAdmin(authUser)) {
+      res.status(403).json({ error: 'You can only react to messages in your conversations' });
       return;
     }
     msg.reactions = msg.reactions || [];
@@ -5977,6 +6728,8 @@ async function startServer() {
   // DELETE FOR EVERYONE
   app.post('/api/messages/:id/delete-everyone', (req: Request, res: Response) => {
     const { id } = req.params;
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     const { senderId, removeForSender } = req.body;
     const msg = db.messages.find(m => m.id === id);
     if (!msg) {
@@ -5984,13 +6737,11 @@ async function startServer() {
       return;
     }
 
-    const caller = db.users.find(u => u.uid === senderId);
-    const isAdmin = caller?.role === 'admin';
-
-    if (msg.senderId !== senderId && !isAdmin) {
+    if (msg.senderId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'You can only delete your own sent messages for everyone' });
       return;
     }
+    const effectiveActorId = String(senderId || authUser.uid).trim();
 
     msg.deleted = true;
     msg.deletedByUser = true;
@@ -6007,8 +6758,8 @@ async function startServer() {
     msg.isVideo = false;
     if (removeForSender) {
       msg.deletedFor = msg.deletedFor || [];
-      if (!msg.deletedFor.includes(senderId)) {
-        msg.deletedFor.push(senderId);
+      if (!msg.deletedFor.includes(effectiveActorId)) {
+        msg.deletedFor.push(effectiveActorId);
       }
     }
     saveDb();
@@ -6017,7 +6768,7 @@ async function startServer() {
       type: 'message:deleted',
       messageId: id,
       chatId: msg.chatId,
-      removedForUids: removeForSender ? [senderId] : []
+      removedForUids: removeForSender ? [effectiveActorId] : []
     };
     pushToUser(msg.senderId, deletedPayload);
     pushToUser(msg.receiverId, deletedPayload);
@@ -6033,9 +6784,15 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    const authUser = requireSelfOrAdmin(req, res, String(uid).trim());
+    if (!authUser) return;
     const msg = db.messages.find(m => m.id === id);
     if (!msg) {
       res.status(404).json({ error: 'Message not found' });
+      return;
+    }
+    if (msg.senderId !== uid && msg.receiverId !== uid && !isUserAdmin(authUser)) {
+      res.status(403).json({ error: 'You can only remove messages from your own conversations' });
       return;
     }
 
@@ -6057,6 +6814,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid and otherUid are required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     const chatId = [uid, otherUid].sort().join('_');
     const now = Date.now();
     const user = db.users.find(u => u.uid === uid);
@@ -6102,6 +6860,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     const user = db.users.find(u => u.uid === uid);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -6147,6 +6906,7 @@ async function startServer() {
   // CHAT HISTORY CONTROL SETTINGS (Save History toggle + Auto-Delete timer)
   app.post('/api/users/:uid/chat-history-settings', (req: Request, res: Response) => {
     const { uid } = req.params;
+    if (!requireSelfOrAdmin(req, res, String(uid || '').trim())) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -6171,6 +6931,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     const messageIdSet = new Set<string>(
       Array.isArray(req.body?.messageIds) ? req.body.messageIds.map((id: any) => String(id || '').trim()).filter(Boolean) : []
     );
@@ -6216,11 +6977,169 @@ async function startServer() {
     createdAt: number;
   }>();
 
+  let cachedDynamicTurn: { servers: Array<Record<string, any>>; expiresAt: number } | null = null;
+
+  app.get('/api/calls/turn-credentials', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
+
+    const fallbackStunServers = [
+      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:stun2.l.google.com:19302' }
+    ];
+
+    const hasRelayUrl = (list: Array<Record<string, any>>): boolean =>
+      list.some((item) => {
+        const urls = Array.isArray(item?.urls)
+          ? item.urls
+          : typeof item?.urls === 'string'
+            ? [item.urls]
+            : [];
+        return urls.some((u) => /^turns?:/i.test(String(u || '').trim()));
+      });
+
+    const rawUrls = (process.env.TURN_URLS || '')
+      .split(/[\s,]+/)
+      .map((u) => u.trim())
+      .filter((u) => /^(turns?|stuns?):/i.test(u));
+
+    if (rawUrls.length > 0) {
+      const ttl = Math.max(60, Math.min(86400, Number(process.env.TURN_TTL_SECONDS) || 3600));
+      const sharedSecret = (process.env.TURN_SHARED_SECRET || '').trim();
+      if (sharedSecret) {
+        const expiresAt = Math.floor(Date.now() / 1000) + ttl;
+        const username = `${expiresAt}:${authUser.uid || 'nova-peer'}`;
+        const credential = crypto.createHmac('sha1', sharedSecret).update(username).digest('base64');
+        const servers = [...fallbackStunServers, { urls: rawUrls, username, credential }];
+        res.setHeader('X-Nova-Relay-Configured', hasRelayUrl(servers) ? 'true' : 'false');
+        res.json(servers);
+        return;
+      }
+
+      const staticUser = (process.env.TURN_USERNAME || '').trim();
+      const staticPass = (process.env.TURN_CREDENTIAL || '').trim();
+      const servers =
+        staticUser && staticPass
+          ? [...fallbackStunServers, { urls: rawUrls, username: staticUser, credential: staticPass }]
+          : [...fallbackStunServers, { urls: rawUrls }];
+      res.setHeader('X-Nova-Relay-Configured', hasRelayUrl(servers) ? 'true' : 'false');
+      res.json(servers);
+      return;
+    }
+
+    const now = Date.now();
+    if (cachedDynamicTurn && cachedDynamicTurn.expiresAt > now) {
+      res.setHeader('X-Nova-Relay-Configured', hasRelayUrl(cachedDynamicTurn.servers) ? 'true' : 'false');
+      res.json(cachedDynamicTurn.servers);
+      return;
+    }
+
+    // Optional Cloudflare Realtime TURN (UDP/TCP/TLS 443 relay across global PoPs incl. India)
+    const cfKeyId = (process.env.CLOUDFLARE_TURN_KEY_ID || '').trim();
+    const cfApiToken = (process.env.CLOUDFLARE_TURN_API_TOKEN || '').trim();
+    if (cfKeyId && cfApiToken) {
+      try {
+        const ttl = Math.max(60, Math.min(86400, Number(process.env.TURN_TTL_SECONDS) || 3600));
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        const cfRes = await fetch(
+          `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(cfKeyId)}/credentials/generate-ice-servers`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${cfApiToken}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ ttl }),
+            signal: controller.signal
+          }
+        ).finally(() => clearTimeout(timer));
+
+        if (cfRes.ok) {
+          const payload: any = await cfRes.json();
+          const iceList = Array.isArray(payload?.iceServers)
+            ? payload.iceServers
+            : payload?.iceServers && typeof payload.iceServers === 'object'
+              ? [payload.iceServers]
+              : [];
+          if (iceList.length > 0) {
+            const merged = [...fallbackStunServers, ...iceList];
+            cachedDynamicTurn = {
+              servers: merged,
+              expiresAt: now + Math.max(60, Math.min(600, Math.floor(ttl / 2))) * 1000
+            };
+            res.setHeader('X-Nova-Relay-Configured', hasRelayUrl(merged) ? 'true' : 'false');
+            res.json(merged);
+            return;
+          }
+        }
+      } catch {}
+    }
+
+    // Optional Metered.ca dynamic TURN / Open Relay
+    const meteredDomain = (process.env.METERED_TURN_DOMAIN || '')
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/.*$/, '');
+    const meteredApiKey = (process.env.METERED_TURN_API_KEY || '').trim();
+    if (meteredDomain && meteredApiKey && /^[a-z0-9.-]+$/i.test(meteredDomain)) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        const meteredRes = await fetch(
+          `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`,
+          { signal: controller.signal }
+        ).finally(() => clearTimeout(timer));
+
+        if (meteredRes.ok) {
+          const payload: any = await meteredRes.json();
+          if (Array.isArray(payload) && payload.length > 0) {
+            const merged = [...fallbackStunServers, ...payload];
+            cachedDynamicTurn = {
+              servers: merged,
+              expiresAt: now + 5 * 60 * 1000
+            };
+            res.setHeader('X-Nova-Relay-Configured', hasRelayUrl(merged) ? 'true' : 'false');
+            res.json(merged);
+            return;
+          }
+        }
+      } catch {}
+    }
+
+    res.setHeader('X-Nova-Relay-Configured', 'false');
+    res.json(fallbackStunServers);
+  });
+
   app.post('/api/calls/signal', (req: Request, res: Response) => {
-    const { callId, type, callerId, receiverId, senderId, callType, sdp, candidate, durationSeconds } = req.body;
+    let parsedBody: any = req.body;
+    if (typeof req.body === 'string') {
+      try {
+        parsedBody = JSON.parse(req.body);
+      } catch {
+        parsedBody = {};
+      }
+    }
+    const token = extractBearerToken(req.headers.authorization, parsedBody?.token);
+    const tokenPayload = verifySessionToken(token);
+    const callerAuthUser = tokenPayload
+      ? db.users.find(u => u.uid === tokenPayload.uid && !u.deleted && !u.banned)
+      : undefined;
+    if (!callerAuthUser || (tokenPayload?.sid && (callerAuthUser.sessions || []).some(s => s.sessionId === tokenPayload.sid && s.revoked))) {
+      res.status(401).json({ error: 'Authentication required to send call signals.' });
+      return;
+    }
+
+    const { callId, type, callerId, receiverId, senderId, callType, sdp, candidate, durationSeconds, negotiationId, signalMessage } = parsedBody || {};
 
     if (!callId || !type || !receiverId) {
       res.status(400).json({ error: 'callId, type, and receiverId are required' });
+      return;
+    }
+    const expectedActorId = String(senderId || callerId || callerAuthUser.uid).trim();
+    if (expectedActorId !== callerAuthUser.uid && !isUserAdmin(callerAuthUser)) {
+      res.status(403).json({ error: 'Forbidden: Signal actor mismatch.' });
       return;
     }
 
@@ -6232,7 +7151,7 @@ async function startServer() {
 
       // 2. Persist a Voice/Video call notification message into DM chat history once
       const meta = activeCallMeta.get(callId);
-      const resolvedCallerId = meta?.callerId || senderId || callerId || '';
+      const resolvedCallerId = meta?.callerId || senderId || callerId || callerAuthUser.uid;
       const resolvedReceiverId = meta?.receiverId || receiverId;
       const resolvedCallType: 'voice' | 'video' = meta?.callType || (callType === 'video' ? 'video' : 'voice');
 
@@ -6247,7 +7166,7 @@ async function startServer() {
           const outcome: 'answered' | 'missed' | 'declined' =
             meta?.answeredAt || computedDuration > 0
               ? 'answered'
-              : (senderId && senderId === resolvedReceiverId ? 'declined' : 'missed');
+              : ((senderId || callerAuthUser.uid) === resolvedReceiverId ? 'declined' : 'missed');
 
           const callText = formatCallLogMessageText({
             callType: resolvedCallType,
@@ -6287,7 +7206,7 @@ async function startServer() {
         callId,
         type: 'call_ended',
         receiverId,
-        senderId: senderId || callerId,
+        senderId: senderId || callerId || callerAuthUser.uid,
         timestamp: now
       };
       const endSig2: CallSignal = {
@@ -6295,8 +7214,8 @@ async function startServer() {
         seq: ++globalSignalSeq,
         callId,
         type: 'call_ended',
-        receiverId: senderId || callerId || '',
-        senderId,
+        receiverId: senderId || callerId || callerAuthUser.uid || '',
+        senderId: senderId || callerAuthUser.uid,
         timestamp: now
       };
       db.callSignals.push(endSig1);
@@ -6309,7 +7228,7 @@ async function startServer() {
       return;
     }
 
-    const callerUser = db.users.find(u => u.uid === (senderId || callerId));
+    const callerUser = callerAuthUser;
     const receiverUser = db.users.find(u => u.uid === receiverId);
     if (callerUser && receiverUser && isBlockedBetween(callerUser, receiverUser)) {
       res.status(403).json({ error: 'Calls are unavailable between blocked users.' });
@@ -6319,7 +7238,7 @@ async function startServer() {
     let calleeOnline = false;
     if (type === 'call_invite') {
       activeCallMeta.set(callId, {
-        callerId: callerId || senderId,
+        callerId: callerId || senderId || callerAuthUser.uid,
         receiverId,
         callType: callType === 'video' ? 'video' : 'voice',
         createdAt: now
@@ -6344,14 +7263,19 @@ async function startServer() {
       seq: ++globalSignalSeq,
       callId,
       type,
-      callerId: callerId || senderId,
-      callerName: req.body.callerName || callerUser?.fullName,
-      callerUsername: req.body.callerUsername || callerUser?.username,
-      callerAvatar: req.body.callerAvatar || callerUser?.avatar,
+      callerId: callerId || senderId || callerAuthUser.uid,
+      callerName: parsedBody.callerName || callerUser?.fullName,
+      callerUsername: parsedBody.callerUsername || callerUser?.username,
+      callerAvatar: parsedBody.callerAvatar || callerUser?.avatar,
       receiverId,
-      senderId: senderId || callerId,
+      senderId: senderId || callerId || callerAuthUser.uid,
       callType: callType || 'voice',
       ...(type === 'call_invite' ? { calleeOnline } : {}),
+      ...(typeof parsedBody.videoEnabled === 'boolean' ? { videoEnabled: parsedBody.videoEnabled } : {}),
+      ...(typeof parsedBody.audioEnabled === 'boolean' ? { audioEnabled: parsedBody.audioEnabled } : {}),
+      ...(typeof parsedBody.screenSharing === 'boolean' ? { screenSharing: parsedBody.screenSharing } : {}),
+      ...(negotiationId ? { negotiationId } : {}),
+      ...(signalMessage !== undefined ? { signalMessage } : {}),
       sdp,
       candidate,
       timestamp: now
@@ -6364,6 +7288,8 @@ async function startServer() {
 
   app.get('/api/calls/poll/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || '').trim());
+    if (!authUser) return;
     const sinceSeq = Number(req.query.sinceSeq || 0);
     const sinceTs = Number(req.query.since || 0);
     const callId = req.query.callId ? String(req.query.callId) : undefined;
@@ -6399,6 +7325,7 @@ async function startServer() {
   // CONVERSATIONS LIST (All chat partners with latest message and real unread count)
   app.get('/api/messages/conversations/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
+    if (!requireSelfOrAdmin(req, res, String(uid || '').trim())) return;
     const user = db.users.find(u => u.uid === uid && !u.deleted && !u.banned);
     if (!user) {
       res.status(404).json({ error: 'User not found' });
@@ -6463,69 +7390,11 @@ async function startServer() {
       return tB - tA;
     });
 
-    res.json({ conversations });
-  });
-
-  // IN-APP WHATSAPP WORKSPACE THREADS (PERSISTENT PER USER)
-  app.get('/api/whatsapp/threads/:uid', (req: Request, res: Response) => {
-    const uid = String(req.params.uid || '').trim();
-    if (!uid) {
-      res.status(400).json({ error: 'uid is required' });
-      return;
-    }
-    if (!db.whatsappThreads || Array.isArray(db.whatsappThreads)) {
-      db.whatsappThreads = {};
-    }
-    res.json({ success: true, threads: db.whatsappThreads[uid] || {} });
-  });
-
-  app.post('/api/whatsapp/threads/send', (req: Request, res: Response) => {
-    const uid = String(req.body?.uid || '').trim();
-    const rawKey = String(req.body?.threadKey || '').trim();
-    const phoneDigits = normalizePhoneDigits(req.body?.phoneDigits || rawKey);
-    const threadKey = rawKey || (phoneDigits ? `phone:${phoneDigits}` : '');
-    const text = String(req.body?.text || '').trim().slice(0, 2000);
-    if (!uid || !threadKey || !text) {
-      res.status(400).json({ error: 'uid, threadKey, and text are required.' });
-      return;
-    }
-    if (!db.whatsappThreads || Array.isArray(db.whatsappThreads)) {
-      db.whatsappThreads = {};
-    }
-    if (!db.whatsappThreads[uid]) {
-      db.whatsappThreads[uid] = {};
-    }
-    const entry = {
-      id: `wa_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      text,
-      sender: 'me' as const,
-      timestamp: Date.now(),
-      ...(phoneDigits ? { phoneDigits } : {})
-    };
-    const existing = Array.isArray(db.whatsappThreads[uid][threadKey])
-      ? db.whatsappThreads[uid][threadKey]
-      : [];
-    db.whatsappThreads[uid][threadKey] = [...existing, entry].slice(-120);
-    scheduleSaveDb(800);
+    const paginated = applyOptionalPagination(conversations, req);
     res.json({
-      success: true,
-      message: entry,
-      messages: db.whatsappThreads[uid][threadKey]
+      conversations: paginated.items,
+      ...(paginated.paginated ? { pagination: paginated.paginated } : {})
     });
-  });
-
-  app.delete('/api/whatsapp/threads/:uid/:threadKey', (req: Request, res: Response) => {
-    const uid = String(req.params.uid || '').trim();
-    const threadKey = decodeURIComponent(String(req.params.threadKey || '').trim());
-    if (!uid || !threadKey) {
-      res.status(400).json({ error: 'uid and threadKey are required' });
-      return;
-    }
-    if (db.whatsappThreads && db.whatsappThreads[uid]) {
-      delete db.whatsappThreads[uid][threadKey];
-      scheduleSaveDb(500);
-    }
-    res.json({ success: true });
   });
 
   // ADMIN MESSAGE INSPECTION (Admin can review any user's sent & received messages)
@@ -6555,8 +7424,9 @@ async function startServer() {
   // REELS ENDPOINTS (Real uploaded Reels only, zero fake data)
   app.get('/api/reels', (req: Request, res: Response) => {
     db.reels = db.reels || [];
-    const viewerUid = String(req.query.viewerUid || '').trim();
-    const viewer = viewerUid ? db.users.find(u => u.uid === viewerUid) : undefined;
+    const authCtx = getAuthContext(req);
+    const viewer = !('error' in authCtx) ? authCtx.user : undefined;
+    const viewerUid = viewer?.uid || '';
     const activeUsersMap = new Map(
       db.users.filter(u => !u.deleted && !u.banned && !u.deactivated).map(u => [u.uid, u])
     );
@@ -6569,12 +7439,19 @@ async function startServer() {
       })
       .sort((a, b) => b.createdAt - a.createdAt)
       .map(r => maskContentPrivacy(r, viewerUid));
-    res.json({ reels: visibleReels });
+    const paginated = applyOptionalPagination(visibleReels, req);
+    res.json({
+      reels: paginated.items,
+      ...(paginated.paginated ? { pagination: paginated.paginated } : {})
+    });
   });
 
   app.post('/api/reels', async (req: Request, res: Response) => {
     const { authorId, videoUrl, filter, caption, captionEffect, mediaEdit, audioTitle, song, songSegments, durationSec } = req.body;
-    const author = db.users.find(u => u.uid === authorId && !u.deleted && !u.banned);
+    const authUser = requireSelfOrAdmin(req, res, String(authorId || '').trim());
+    if (!authUser) return;
+    const resolvedAuthorId = String(authorId || authUser.uid).trim();
+    const author = db.users.find(u => u.uid === resolvedAuthorId && !u.deleted && !u.banned);
     if (!author) {
       res.status(404).json({ error: 'Author not found' });
       return;
@@ -6595,7 +7472,7 @@ async function startServer() {
     const persistedVideoUrl = await persistAndNormalizeMediaUri(String(videoUrl || ''), 'reel', true);
     const newReel: ReelRecord = {
       id: 'reel_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6),
-      authorId,
+      authorId: resolvedAuthorId,
       authorName: author.fullName,
       authorUsername: author.username,
       authorAvatar: author.avatar || DEFAULT_HUMAN_AVATAR,
@@ -6627,16 +7504,16 @@ async function startServer() {
 
   app.put('/api/reels/:id', (req: Request, res: Response) => {
     const { id } = req.params;
-    const { authorId, caption, filter, captionEffect, mediaEdit, songSegments } = req.body || {};
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
+    const { caption, filter, captionEffect, mediaEdit, songSegments } = req.body || {};
     db.reels = db.reels || [];
     const reel = db.reels.find(r => r.id === id);
     if (!reel) {
       res.status(404).json({ error: 'Reel not found' });
       return;
     }
-    const caller = db.users.find(u => u.uid === authorId);
-    const isAdmin = caller?.role === 'admin';
-    if (reel.authorId !== authorId && !isAdmin) {
+    if (reel.authorId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'You can only edit your own reels' });
       return;
     }
@@ -6656,6 +7533,9 @@ async function startServer() {
   app.post('/api/reels/:id/like', (req: Request, res: Response) => {
     const { id } = req.params;
     const { uid } = req.body;
+    const authUser = requireSelfOrAdmin(req, res, String(uid || '').trim());
+    if (!authUser) return;
+    const actorUid = String(uid || authUser.uid).trim();
     db.reels = db.reels || [];
     const reel = db.reels.find(r => r.id === id);
     if (!reel) {
@@ -6664,10 +7544,10 @@ async function startServer() {
     }
 
     reel.likes = reel.likes || [];
-    if (reel.likes.includes(uid)) {
-      reel.likes = reel.likes.filter(x => x !== uid);
+    if (reel.likes.includes(actorUid)) {
+      reel.likes = reel.likes.filter(x => x !== actorUid);
     } else {
-      reel.likes.push(uid);
+      reel.likes.push(actorUid);
     }
     saveDb();
 
@@ -6678,6 +7558,9 @@ async function startServer() {
   app.post('/api/reels/:id/view', (req: Request, res: Response) => {
     const { id } = req.params;
     const { viewerId, viewerName, viewerUsername, viewerAvatar, durationSeconds } = req.body || {};
+    const authUser = requireSelfOrAdmin(req, res, String(viewerId || '').trim());
+    if (!authUser) return;
+    const resolvedViewerId = String(viewerId || authUser.uid).trim();
     db.reels = db.reels || [];
     const reel = db.reels.find(r => r.id === id);
     if (!reel) {
@@ -6687,7 +7570,7 @@ async function startServer() {
 
     const updated = upsertContentViewerRecord(
       reel.viewers,
-      { viewerId, viewerName, viewerUsername, viewerAvatar, durationSeconds, defaultAvatar: DEFAULT_HUMAN_AVATAR },
+      { viewerId: resolvedViewerId, viewerName: viewerName || authUser.fullName, viewerUsername: viewerUsername || authUser.username, viewerAvatar: viewerAvatar || authUser.avatar, durationSeconds, defaultAvatar: DEFAULT_HUMAN_AVATAR },
       reel.authorId,
       { defaultDuration: 5 }
     );
@@ -6698,13 +7581,14 @@ async function startServer() {
       success: true,
       viewersCount: reel.viewers.length,
       totalViewsCount: reel.viewers.reduce((sum, v) => sum + (v.viewCount || 1), 0),
-      viewers: canViewViewerIdentities(reel.authorId, viewerId) ? reel.viewers : []
+      viewers: canViewViewerIdentities(reel.authorId, resolvedViewerId) ? reel.viewers : []
     });
   });
 
   app.delete('/api/reels/:id', (req: Request, res: Response) => {
     const { id } = req.params;
-    const { authorId } = req.body;
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     db.reels = db.reels || [];
     const reel = db.reels.find(r => r.id === id);
     if (!reel) {
@@ -6712,10 +7596,7 @@ async function startServer() {
       return;
     }
 
-    const caller = db.users.find(u => u.uid === authorId);
-    const isAdmin = caller?.role === 'admin';
-
-    if (reel.authorId !== authorId && !isAdmin) {
+    if (reel.authorId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'You can only delete your own reels' });
       return;
     }
@@ -6730,7 +7611,9 @@ async function startServer() {
   app.get('/api/share/:type/:id', (req: Request, res: Response) => {
     const rawType = String(req.params.type || '').toLowerCase();
     const id = String(req.params.id || '').trim();
-    const viewerUid = req.query.viewerUid ? String(req.query.viewerUid).trim() : null;
+    const authCtx = getAuthContext(req);
+    const viewer = !('error' in authCtx) ? authCtx.user : undefined;
+    const viewerUid = viewer?.uid || null;
 
     if (rawType !== 'reel' && rawType !== 'post' && rawType !== 'story') {
       res.status(400).json({ error: 'Invalid shared content type.' });
@@ -6754,7 +7637,6 @@ async function startServer() {
       return;
     }
 
-    const viewer = viewerUid ? db.users.find(u => u.uid === viewerUid && !u.deleted) : undefined;
     if (viewer && isBlockedBetween(viewer, author)) {
       res.status(403).json({ error: 'This shared content is unavailable.' });
       return;
@@ -6788,6 +7670,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.downloadRequests = db.downloadRequests || [];
     const incoming = db.downloadRequests
       .filter(r => r.ownerId === uid)
@@ -6804,6 +7687,7 @@ async function startServer() {
       res.status(400).json({ error: 'contentType, contentId, and requesterId are required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, String(requesterId).trim())) return;
 
     const requester = db.users.find(u => u.uid === requesterId && !u.deleted && !u.banned);
     if (!requester) {
@@ -6934,13 +7818,15 @@ async function startServer() {
   app.post('/api/download-requests/:id/respond', (req: Request, res: Response) => {
     const { id } = req.params;
     const { ownerId, action } = req.body || {};
+    const authUser = requireSelfOrAdmin(req, res, String(ownerId || '').trim());
+    if (!authUser) return;
     db.downloadRequests = db.downloadRequests || [];
     const record = db.downloadRequests.find(r => r.id === id);
     if (!record) {
       res.status(404).json({ error: 'Download request not found.' });
       return;
     }
-    if (record.ownerId !== ownerId) {
+    if (record.ownerId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'Only the uploader can approve or decline this download.' });
       return;
     }
@@ -6970,9 +7856,11 @@ async function startServer() {
   app.post('/api/download-requests/:id/downloaded', (req: Request, res: Response) => {
     const { id } = req.params;
     const { requesterId } = req.body || {};
+    const authUser = requireSelfOrAdmin(req, res, String(requesterId || '').trim());
+    if (!authUser) return;
     db.downloadRequests = db.downloadRequests || [];
     const record = db.downloadRequests.find(r => r.id === id);
-    if (record && record.requesterId === requesterId && record.status === 'approved') {
+    if (record && (record.requesterId === authUser.uid || isUserAdmin(authUser)) && record.status === 'approved') {
       record.autoDownloaded = true;
       record.updatedAt = Date.now();
       saveDb();
@@ -6983,6 +7871,7 @@ async function startServer() {
   // CLEAR DOWNLOAD REQUESTS LIST (Uploader/Requester authority)
   app.delete('/api/download-requests/clear/:uid', (req: Request, res: Response) => {
     const { uid } = req.params;
+    if (!requireSelfOrAdmin(req, res, String(uid || '').trim())) return;
     const scope = String(req.query.scope || req.body?.scope || 'incoming');
     db.downloadRequests = db.downloadRequests || [];
     const toRemove = db.downloadRequests.filter(r =>
@@ -7007,14 +7896,15 @@ async function startServer() {
   // REMOVE SINGLE DOWNLOAD REQUEST ITEM (Uploader/Requester authority)
   app.delete('/api/download-requests/:id', (req: Request, res: Response) => {
     const { id } = req.params;
-    const ownerId = String(req.query.uid || req.body?.ownerId || req.body?.uid || '').trim();
+    const authUser = requireAuth(req, res);
+    if (!authUser) return;
     db.downloadRequests = db.downloadRequests || [];
     const record = db.downloadRequests.find(r => r.id === id);
     if (!record) {
       res.status(404).json({ error: 'Download request not found.' });
       return;
     }
-    if (ownerId && record.ownerId !== ownerId && record.requesterId !== ownerId) {
+    if (record.ownerId !== authUser.uid && record.requesterId !== authUser.uid && !isUserAdmin(authUser)) {
       res.status(403).json({ error: 'Only the uploader or requester can remove this item.' });
       return;
     }
@@ -7523,20 +8413,21 @@ async function startServer() {
     let channel = 'YouTube';
     const thumb = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
+    const ctrlResolve = new AbortController();
+    const timeoutResolve = setTimeout(() => ctrlResolve.abort(), 4000);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 4000);
       const oembedRes = await fetch(
         `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
-        { signal: controller.signal }
+        { signal: ctrlResolve.signal }
       );
-      clearTimeout(timeout);
       if (oembedRes.ok) {
         const meta: any = await oembedRes.json();
         if (meta?.title) title = String(meta.title);
         if (meta?.author_name) channel = String(meta.author_name);
       }
-    } catch {}
+    } catch {} finally {
+      clearTimeout(timeoutResolve);
+    }
 
     const uid = String(req.query.uid || '').trim();
     if (uid) {
@@ -7567,6 +8458,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid, videoId, and title are required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
 
     if (!db.watchHistory || Array.isArray(db.watchHistory)) {
       db.watchHistory = {};
@@ -8408,6 +9300,7 @@ async function startServer() {
         }
       } finally {
         if (stallTimer) clearTimeout(stallTimer);
+        try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
         await new Promise<void>((resolve) => ws.end(() => resolve()));
       }
       const headerStr = headerProbe.toString('ascii');
@@ -8518,11 +9411,26 @@ async function startServer() {
           if (value && value.byteLength > 0) {
             const ok = res.write(Buffer.from(value));
             if (!ok) {
-              await new Promise<void>((resolve) => res.once('drain', resolve));
+              await new Promise<void>((resolve) => {
+                const cleanup = () => {
+                  res.off('drain', onSettle);
+                  res.off('close', onSettle);
+                  res.off('error', onSettle);
+                };
+                const onSettle = () => {
+                  cleanup();
+                  resolve();
+                };
+                res.once('drain', onSettle);
+                res.once('close', onSettle);
+                res.once('error', onSettle);
+              });
             }
           }
         }
-      } catch {}
+      } catch {} finally {
+        try { await Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+      }
       if (!res.writableEnded) res.end();
       return true;
     } catch {
@@ -10568,6 +11476,7 @@ async function startServer() {
   // PERMANENT RECENT SEARCHES (Per-user Web + People search history)
   app.get('/api/recent-searches/:uid', (req: Request, res: Response) => {
     const uid = String(req.params.uid || '').trim();
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.recentSearches = db.recentSearches || {};
     const record = db.recentSearches[uid] || { web: [], people: [] };
     res.json({
@@ -10584,6 +11493,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.recentSearches = db.recentSearches || {};
     const current = db.recentSearches[uid] || { web: [], people: [] };
     if (scope === 'people' && value && typeof value === 'object' && value.uid) {
@@ -10605,6 +11515,7 @@ async function startServer() {
       res.status(400).json({ error: 'uid is required' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.recentSearches = db.recentSearches || {};
     const current = db.recentSearches[uid] || { web: [], people: [] };
     if (scope === 'people') {
@@ -10617,15 +11528,21 @@ async function startServer() {
     res.json({ success: true, web: current.web, people: current.people });
   });
 
-  // STREAM MUSIC TRACK SAFELY (Fallback proxy with silent nova-ref resolver, Range & attachment export support)
+  // STREAM MUSIC TRACK SAFELY (Fallback proxy with silent nova-ref resolver, SSRF check, Range & attachment export support)
   const resolvedRefAudioCache = new Map<string, { url: string; expiresAt: number }>();
   app.get('/api/music/stream', async (req: Request, res: Response) => {
     let rawUrl = String(req.query.url || '').trim();
-    const refId = String(req.query.ref || '').trim();
+    let refId = String(req.query.ref || '').trim();
     const refTitle = String(req.query.title || '').trim();
     const refArtist = String(req.query.artist || '').trim();
     const isDownload = String(req.query.download || '') === '1';
     const requestedName = String(req.query.filename || 'nova_musify_track.m4a').trim();
+
+    // Seamlessly convert legacy or direct ?url=nova-ref://ID into silent ref resolution
+    if (!refId && rawUrl.startsWith('nova-ref://')) {
+      refId = rawUrl.slice('nova-ref://'.length).split(/[/?#]/)[0].trim();
+      rawUrl = '';
+    }
 
     if (!rawUrl && refId) {
       if (!/^[a-zA-Z0-9_-]{11}$/.test(refId)) {
@@ -10667,7 +11584,7 @@ async function startServer() {
       return;
     }
     try {
-      const parsed = new URL(rawUrl);
+      const parsed = await assertSafePublicHttpUrl(rawUrl);
       if (!isAllowedAudioStreamHost(parsed.hostname)) {
         res.status(403).json({ error: 'Unsupported audio host' });
         return;
@@ -10681,19 +11598,18 @@ async function startServer() {
       }
 
       const upstreamCtrl = new AbortController();
-      req.on('close', () => {
-        try { upstreamCtrl.abort(); } catch {}
+      let closed = false;
+      res.on('close', () => {
+        if (!res.writableFinished) {
+          closed = true;
+          try { upstreamCtrl.abort(); } catch {}
+        }
       });
 
-      const upstream = await fetch(rawUrl, { headers, signal: upstreamCtrl.signal });
+      const upstream = await fetchWithSafeRedirects(rawUrl, { headers, signal: upstreamCtrl.signal });
       if (upstream.url) {
-        try {
-          const finalParsed = new URL(upstream.url);
-          if (!isPublicWebUrl(upstream.url) || !isAllowedAudioStreamHost(finalParsed.hostname)) {
-            res.status(403).json({ error: 'Unsupported audio host' });
-            return;
-          }
-        } catch {
+        const finalParsed = await assertSafePublicHttpUrl(upstream.url);
+        if (!isPublicWebUrl(upstream.url) || !isAllowedAudioStreamHost(finalParsed.hostname)) {
           res.status(403).json({ error: 'Unsupported audio host' });
           return;
         }
@@ -10723,18 +11639,31 @@ async function startServer() {
         return;
       }
       const reader = upstream.body.getReader();
-      req.on('close', () => {
-        try { reader.cancel(); } catch {}
-      });
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value && !res.writableEnded) res.write(Buffer.from(value));
+      const closeHandler = () => {
+        if (!res.writableFinished) {
+          closed = true;
+          try {
+            Promise.resolve(reader.cancel()).catch(() => {});
+          } catch {}
+        }
+      };
+      res.on('close', closeHandler);
+      try {
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done || closed) break;
+          if (value && !res.writableEnded) res.write(Buffer.from(value));
+        }
+      } finally {
+        res.off('close', closeHandler);
+        try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
       }
       if (!res.writableEnded) res.end();
-    } catch {
+    } catch (err: any) {
       if (!res.headersSent) {
-        res.status(502).json({ error: 'Unable to stream audio' });
+        const msg = String(err?.message || '');
+        const isSsrfBlocked = /restricted|private|protocols|credentials|redirects/i.test(msg);
+        res.status(isSsrfBlocked ? 403 : 502).json({ error: isSsrfBlocked ? 'Target audio host is not permitted.' : 'Unable to stream audio' });
       } else if (!res.writableEnded) {
         res.end();
       }
@@ -10749,12 +11678,18 @@ async function startServer() {
       return;
     }
 
+    try {
+      await assertSafePublicHttpUrl(targetUrl);
+    } catch {
+      res.status(403).json({ error: 'Target host is restricted or private.' });
+      return;
+    }
+
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 9000);
     try {
-      const upstream = await fetch(targetUrl, {
+      const upstream = await fetchWithSafeRedirects(targetUrl, {
         signal: ctrl.signal,
-        redirect: 'follow',
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -10777,6 +11712,7 @@ async function startServer() {
 
       const fetchJinaReadableDoc = async (u: string) => {
         try {
+          await assertSafePublicHttpUrl(u);
           const jc = new AbortController();
           const jt = setTimeout(() => jc.abort(), 4000);
           const jr = await fetch(`https://r.jina.ai/${u}`, {
@@ -10891,7 +11827,13 @@ async function startServer() {
       });
     } catch (err: any) {
       clearTimeout(timer);
+      const errMsg = String(err?.message || '');
+      if (/restricted|private|protocols|credentials|redirects/i.test(errMsg)) {
+        res.status(403).json({ error: 'Target host is restricted or private.' });
+        return;
+      }
       try {
+        await assertSafePublicHttpUrl(targetUrl);
         const jc = new AbortController();
         const jt = setTimeout(() => jc.abort(), 4500);
         const jr = await fetch(`https://r.jina.ai/${targetUrl}`, {
@@ -11153,11 +12095,18 @@ async function startServer() {
       return;
     }
 
+    let targetParsed: URL;
+    try {
+      targetParsed = await assertSafePublicHttpUrl(targetUrl);
+    } catch {
+      res.status(403).type('text/plain').send('Target host is restricted or private.');
+      return;
+    }
+
     const sessionKey = String(req.query.session || req.ip || 'nova_browser').trim().slice(0, 64) || 'nova_browser';
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 11000);
     try {
-      const targetParsed = new URL(targetUrl);
       const method = String(req.method || 'GET').toUpperCase();
       const upstreamHeaders: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -11186,16 +12135,19 @@ async function startServer() {
         }
       }
 
-      const upstream = await fetch(targetUrl, {
+      const upstream = await fetchWithSafeRedirects(targetUrl, {
         method,
         signal: ctrl.signal,
-        redirect: 'follow',
         headers: upstreamHeaders,
         ...(bodyPayload !== undefined ? { body: bodyPayload } : {})
       });
       clearTimeout(timer);
 
       const finalUrl = upstream.url || targetUrl;
+      if (!isPublicWebUrl(finalUrl)) {
+        res.status(403).type('text/plain').send('Blocked unsafe redirect.');
+        return;
+      }
       const contentType = String(upstream.headers.get('content-type') || '');
       res.removeHeader('X-Frame-Options');
       res.removeHeader('Content-Security-Policy');
@@ -11246,13 +12198,14 @@ async function startServer() {
       res.setHeader('Cache-Control', 'public, max-age=3600');
       if (contentType) res.type(contentType);
       res.status(upstream.status).send(buf);
-    } catch {
+    } catch (err: any) {
       clearTimeout(timer);
-      res.status(502).type('text/plain').send('Upstream asset proxy failed.');
+      const isSsrf = /restricted|private|protocols|credentials|redirects/i.test(String(err?.message || ''));
+      res.status(isSsrf ? 403 : 502).type('text/plain').send(isSsrf ? 'Blocked unsafe redirect.' : 'Upstream asset proxy failed.');
     }
   });
 
-  // IN-APP WEB PROXY (Supports GET/POST/PUT/PATCH/DELETE + Cookie Jar for interactive prompts, sign-ups, shopping carts, and all search links)
+  // IN-APP WEB PROXY (Supports GET/POST/PUT/PATCH/DELETE + Cookie Jar + SSRF protection)
   app.all('/api/web-proxy', async (req: Request, res: Response) => {
     applyProxyCorsHeaders(req, res);
     if (req.method === 'OPTIONS') {
@@ -11267,10 +12220,17 @@ async function startServer() {
       return;
     }
 
+    let targetParsed: URL;
+    try {
+      targetParsed = await assertSafePublicHttpUrl(targetUrl);
+    } catch {
+      res.status(403).type('html').send('<html><body style="font-family:sans-serif;padding:32px;"><h2>Blocked target</h2><p>Target host is restricted or private.</p></body></html>');
+      return;
+    }
+
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 11000);
     try {
-      const targetParsed = new URL(targetUrl);
       const method = String(req.method || 'GET').toUpperCase();
       const upstreamHeaders: Record<string, string> = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -11299,10 +12259,9 @@ async function startServer() {
         }
       }
 
-      const upstream = await fetch(targetUrl, {
+      const upstream = await fetchWithSafeRedirects(targetUrl, {
         method,
         signal: ctrl.signal,
-        redirect: 'follow',
         headers: upstreamHeaders,
         ...(bodyPayload !== undefined ? { body: bodyPayload } : {})
       });
@@ -12255,6 +13214,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
   // USER PROBLEM SOLVER & HELP DESK AI (Supports screenshot/screen-recording attachments)
   app.get('/api/ai/support/history/:uid', (req: Request, res: Response) => {
     const uid = String(req.params.uid || '').trim();
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.supportTickets = db.supportTickets || [];
     const tickets = db.supportTickets
       .filter((t) => t.uid === uid)
@@ -12265,6 +13225,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
 
   app.delete('/api/ai/support/history/:uid', (req: Request, res: Response) => {
     const uid = String(req.params.uid || '').trim();
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.supportTickets = (db.supportTickets || []).filter((t) => t.uid !== uid);
     saveDb();
     res.json({ success: true });
@@ -12273,6 +13234,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
   app.post('/api/ai/support', async (req: Request, res: Response) => {
     try {
       const { uid, problem, category, history, attachments } = req.body || {};
+      if (uid && !requireSelfOrAdmin(req, res, String(uid).trim())) return;
       const cleanProblem = String(problem || '').trim();
       const cleanCategory = String(category || 'General Problem').trim();
       const { items: mediaParts, rejectedReasons } = normalizeAiAttachmentsPayload(attachments);
@@ -12639,6 +13601,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
       res.status(400).json({ error: 'Please describe your problem before sending.' });
       return;
     }
+    if (!requireSelfOrAdmin(req, res, cleanUid)) return;
 
     const user = db.users.find((u) => u.uid === cleanUid && !u.deleted);
     if (!user) {
@@ -12713,6 +13676,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
 
   app.get('/api/reports/my/:uid', (req: Request, res: Response) => {
     const uid = String(req.params.uid || '').trim();
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.problemReports = db.problemReports || [];
     const reports = db.problemReports
       .filter((r) => r.uid === uid)
@@ -12728,11 +13692,13 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
     const smtpConfigured = Boolean((process.env.SMTP_USER || process.env.EMAIL_USER) && (process.env.SMTP_PASS || process.env.EMAIL_PASS));
     db.problemReports = db.problemReports || [];
     const reports = [...db.problemReports].sort((a, b) => b.createdAt - a.createdAt);
+    const paginated = applyOptionalPagination(reports, req);
     res.json({
       success: true,
       targetAdminEmail: PROBLEM_REPORT_TARGET_EMAIL,
       smtpConfigured,
-      reports
+      reports: paginated.items,
+      ...(paginated.paginated ? { pagination: paginated.paginated } : {})
     });
   });
 
@@ -12852,6 +13818,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
   app.post('/api/location/update', async (req: Request, res: Response) => {
     const { uid, lat, lng, accuracyMeters, city, region, country, displayAddress, source } = req.body || {};
     const cleanUid = String(uid || '').trim();
+    if (!requireSelfOrAdmin(req, res, cleanUid)) return;
     const user = db.users.find((u) => u.uid === cleanUid && !u.deleted);
     if (!user) {
       res.status(404).json({ error: 'User not found.' });
@@ -12894,6 +13861,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
 
   app.get('/api/location/me/:uid', (req: Request, res: Response) => {
     const uid = String(req.params.uid || '').trim();
+    if (!requireSelfOrAdmin(req, res, uid)) return;
     db.userLocations = db.userLocations || {};
     res.json({ success: true, location: db.userLocations[uid] || null });
   });
@@ -12919,7 +13887,12 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
         };
       })
       .sort((a, b) => b.updatedAt - a.updatedAt);
-    res.json({ success: true, locations });
+    const paginated = applyOptionalPagination(locations, req);
+    res.json({
+      success: true,
+      locations: paginated.items,
+      ...(paginated.paginated ? { pagination: paginated.paginated } : {})
+    });
   });
 
   app.delete('/api/admin/locations/:uid', (req: Request, res: Response) => {
@@ -13091,7 +14064,7 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
   });
 
   // VITE DEV SERVER OR STATIC ASSETS
-  let vite: Awaited<ReturnType<typeof createViteServer>> | null = null;
+  let vite: ViteDevServer | null = null;
   let viteReadyPromise: Promise<void> | null = null;
   if (process.env.NODE_ENV === 'production') {
     const distPath = path.resolve(__dirname, 'dist');
@@ -13119,15 +14092,17 @@ Never fabricate citations or metrics; state assumptions explicitly when data var
       res.sendFile(path.resolve(distPath, 'index.html'));
     });
   } else {
-    viteReadyPromise = createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-        watch: null
-      },
-      appType: 'spa'
-    }).then((createdVite) => {
+    viteReadyPromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          watch: null
+        },
+        appType: 'spa'
+      })
+    ).then((createdVite) => {
       vite = createdVite;
     });
 

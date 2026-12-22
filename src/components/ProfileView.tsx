@@ -1,13 +1,40 @@
-import React, { useEffect, useState } from 'react';
-import { Post, User, FollowUserItem } from '../types/index.ts';
+import React, { useEffect, useRef, useState } from 'react';
+import { Post, ProfileNote, Reel, Story, StoryHighlight, User, FollowUserItem } from '../types/index.ts';
 import { api, hashPassword } from '../services/api.ts';
-import { canChangeUsername, canMessageUser, canViewPrivateFollowLists, DEFAULT_BANNER_DATA_URI, extractUrlsFromText } from '../utils/socialLogic.ts';
+import { realtime } from '../services/realtime.ts';
+import {
+  canChangeUsername,
+  canMessageUser,
+  canViewPrivateFollowLists,
+  DEFAULT_AUDIO_COVER_DATA_URI,
+  DEFAULT_BANNER_DATA_URI,
+  extractUrlsFromText
+} from '../utils/socialLogic.ts';
+import { resolveProxiedMusicUrl } from '../utils/musicLibrary.ts';
 import { getUserPresenceStatus } from '../utils/presence.ts';
 import { EditedMediaStage } from './EditedMediaStage.tsx';
+import { NoteBubbleModal } from './NoteBubbleModal.tsx';
+import {
+  computeCreatorDashboardStats,
+  deleteHighlightForUser,
+  formatCompactCount,
+  getAllActiveNotes,
+  getHighlightsForUser,
+  getSavedPostIds,
+  getSubscribedCreatorIds,
+  HIGHLIGHT_PRESETS,
+  saveHighlightForUser,
+  setAllActiveNotesCache,
+  toggleCreatorSubscription
+} from '../utils/superAppFeatures.ts';
 
 interface ProfileViewProps {
   targetUid: string;
   currentUser: User;
+  allPosts?: Post[];
+  allReels?: Reel[];
+  allStories?: Story[];
+  onOpenReel?: (reelId: string) => void;
   onUpdateCurrentUser: (updated: User) => void;
   onStartChat: (user: User) => void;
   onLogout: () => void;
@@ -18,6 +45,10 @@ interface ProfileViewProps {
 export const ProfileView: React.FC<ProfileViewProps> = ({
   targetUid,
   currentUser,
+  allPosts = [],
+  allReels = [],
+  allStories = [],
+  onOpenReel,
   onUpdateCurrentUser,
   onStartChat,
   onLogout,
@@ -85,8 +116,107 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [blockedProfiles, setBlockedProfiles] = useState<User[]>([]);
   const [loadingBlocked, setLoadingBlocked] = useState(false);
 
+  // Super-App Profile State (Notes, Highlights, Tabs, Professional Dashboard, Subscriptions)
+  const [profileTab, setProfileTab] = useState<'posts' | 'reels' | 'saved' | 'exclusive'>('posts');
+  const [activeNotes, setActiveNotes] = useState<Record<string, ProfileNote>>(() => getAllActiveNotes());
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getNotes()
+      .then((notesMap) => {
+        if (!active || !notesMap) return;
+        setActiveNotes(setAllActiveNotesCache(notesMap));
+      })
+      .catch(() => {});
+
+    const unsub = realtime.subscribe((evt) => {
+      if (!active || evt?.type !== 'notes:updated' || !evt.uid) return;
+      setActiveNotes((prev) => {
+        const next = { ...prev };
+        if (evt.note) {
+          next[evt.uid] = evt.note as ProfileNote;
+        } else {
+          delete next[evt.uid];
+        }
+        return setAllActiveNotesCache(next);
+      });
+    });
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [currentUser.uid]);
+  const [showNoteModal, setShowNoteModal] = useState(false);
+  const [highlights, setHighlights] = useState<StoryHighlight[]>(() => getHighlightsForUser(targetUid));
+  const [showNewHighlightModal, setShowNewHighlightModal] = useState(false);
+  const [newHighlightTitle, setNewHighlightTitle] = useState('');
+  const [newHighlightPresetIdx, setNewHighlightPresetIdx] = useState(0);
+  const [showDashboardDetails, setShowDashboardDetails] = useState(false);
+  const [subscribedCreators, setSubscribedCreators] = useState<string[]>(() => getSubscribedCreatorIds(currentUser.uid));
+  const [noteSongPlaying, setNoteSongPlaying] = useState(false);
+  const noteAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopNoteAudio = () => {
+    if (noteAudioRef.current) {
+      try {
+        noteAudioRef.current.pause();
+        noteAudioRef.current.src = '';
+      } catch {}
+      noteAudioRef.current = null;
+    }
+    setNoteSongPlaying(false);
+  };
+
+  useEffect(() => {
+    setHighlights(getHighlightsForUser(targetUid));
+    setProfileTab('posts');
+    stopNoteAudio();
+    return () => {
+      stopNoteAudio();
+    };
+  }, [targetUid]);
+
+  const handleToggleNoteSong = (note: ProfileNote) => {
+    const track = note.musicTrack;
+    if (!track?.url) return;
+    if (noteSongPlaying && noteAudioRef.current) {
+      stopNoteAudio();
+      return;
+    }
+    stopNoteAudio();
+    const src = resolveProxiedMusicUrl(track.url, track.title, track.artist) || track.url;
+    const audio = new Audio(src);
+    audio.preload = 'auto';
+    noteAudioRef.current = audio;
+    setNoteSongPlaying(true);
+    audio.onended = () => {
+      if (noteAudioRef.current === audio) setNoteSongPlaying(false);
+    };
+    audio.onerror = () => {
+      if (noteAudioRef.current === audio) {
+        setNoteSongPlaying(false);
+        onShowToast('Could not play note track preview', 'info');
+      }
+    };
+    audio.play().catch(() => {
+      if (noteAudioRef.current === audio) setNoteSongPlaying(false);
+    });
+  };
+
   const isSelf = currentUser && targetUid === currentUser.uid;
   const isBlockedByMe = !isSelf && (currentUser.blockedUsers || []).includes(targetUid);
+  const savedPostIds = isSelf ? getSavedPostIds(currentUser.uid) : [];
+  const savedPosts = isSelf ? allPosts.filter((p) => savedPostIds.includes(p.id)) : [];
+  const userReels = allReels.filter((r) => r.authorId === targetUid);
+  const isSubscribedToCreator = subscribedCreators.includes(targetUid);
+  const dashboardStats = computeCreatorDashboardStats({
+    uid: targetUid,
+    posts: allPosts.length > 0 ? allPosts : posts,
+    reels: allReels,
+    stories: allStories
+  });
 
   // Load target user profile
   useEffect(() => {
@@ -548,26 +678,66 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const isFollowing = (currentUser.following || []).includes(profileUser.uid);
   const followsMe = (currentUser.followers || []).includes(profileUser.uid);
+  const activeProfileNote = activeNotes[profileUser.uid] || null;
+  const presence = getUserPresenceStatus(profileUser, currentUser);
 
   return (
     <section className="p-3 sm:p-6 max-w-4xl mx-auto">
+      {/* Creator Top Bar */}
+      <div className="flex items-center justify-between gap-3 px-2 mb-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-display font-extrabold text-lg sm:text-xl text-zinc-950 dark:text-white truncate">
+            @{profileUser.username}
+          </span>
+          {profileUser.isPrivate && (
+            <i className="fa-solid fa-lock text-xs text-zinc-400" title="Private account"></i>
+          )}
+          {profileUser.role === 'admin' && (
+            <span className="px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-500 text-[10px] font-bold">
+              Admin
+            </span>
+          )}
+        </div>
+        {isSelf && (
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowNewHighlightModal(true)}
+              aria-label="Create story highlight"
+              title="New Highlight"
+              className="w-9 h-9 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 hover:border-emerald-500/40 text-zinc-900 dark:text-white flex items-center justify-center text-xs cursor-pointer transition-colors"
+            >
+              <i className="fa-solid fa-plus"></i>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAccountModal(true)}
+              aria-label="Account Settings"
+              title="Account Settings"
+              className="w-9 h-9 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 hover:border-zinc-500 text-zinc-900 dark:text-white flex items-center justify-center text-xs cursor-pointer transition-colors"
+            >
+              <i className="fa-solid fa-bars"></i>
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Profile Card */}
-      <div className="rounded-3xl bg-white dark:bg-[#111115] border border-zinc-200/80 dark:border-zinc-800/80 shadow-sm overflow-hidden mb-6">
-        
+      <div className="rounded-3xl bg-white dark:bg-[#0E1015] border border-zinc-200/80 dark:border-white/10 shadow-xl overflow-hidden mb-6">
         {/* Cover / Background Banner Picture */}
-        <div className="relative w-full h-40 sm:h-52 bg-zinc-900 overflow-hidden">
+        <div className="relative w-full h-36 sm:h-48 bg-zinc-900 overflow-hidden">
           <img
             src={profileUser.banner || DEFAULT_BANNER_DATA_URI}
             alt="Cover background"
             className="w-full h-full object-cover"
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/15 to-transparent"></div>
+          <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent"></div>
           {isSelf && (
             <button
               type="button"
               data-testid="profile-change-cover-btn"
               onClick={handleOpenEdit}
-              className="absolute top-3 right-3 px-3 py-1.5 rounded-xl bg-black/55 hover:bg-black/75 text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
+              className="absolute top-3 right-3 px-3 py-1.5 rounded-xl bg-black/60 backdrop-blur-md hover:bg-black/80 text-white text-xs font-semibold border border-white/15 transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <i className="fa-solid fa-camera"></i>
               <span>Change Cover</span>
@@ -576,23 +746,33 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </div>
 
         {/* Profile Content Details */}
-        <div className="px-5 sm:px-7 pb-6 pt-0 relative">
-          <div className="flex flex-col sm:flex-row items-center sm:items-end justify-between -mt-14 sm:-mt-16 mb-4 gap-4">
-            {/* Avatar */}
-            <div className="relative">
-              <img
-                src={profileUser.avatar}
-                alt={profileUser.fullName}
-                className="w-28 h-28 sm:w-32 sm:h-32 rounded-3xl object-cover ring-4 ring-white dark:ring-[#111115] shadow-xl bg-zinc-800"
-              />
+        <div className="px-4 sm:px-7 pb-6 pt-0 relative">
+          <div className="flex flex-col sm:flex-row items-center sm:items-end justify-between -mt-14 sm:-mt-16 mb-5 gap-4">
+            {/* Crisp Unclipped Avatar with Story/Creator Ring */}
+            <div className="relative shrink-0">
+              <div
+                className={`p-[3px] rounded-full shadow-2xl ${
+                  activeProfileNote
+                    ? 'bg-gradient-to-tr from-emerald-400 via-teal-500 to-purple-600'
+                    : 'bg-zinc-200 dark:bg-zinc-800'
+                }`}
+              >
+                <img
+                  src={profileUser.avatar}
+                  alt={profileUser.fullName}
+                  className="w-28 h-28 sm:w-32 sm:h-32 rounded-full object-cover ring-4 ring-white dark:ring-[#0E1015] bg-zinc-900"
+                />
+              </div>
               {!isSelf && (
-                <span className={`absolute bottom-1 right-1 w-4 h-4 rounded-full ring-4 ring-white dark:ring-[#111115] ${getUserPresenceStatus(profileUser, currentUser).badgeColor}`}></span>
+                <span
+                  className={`absolute bottom-2 right-2 w-4 h-4 rounded-full ring-4 ring-white dark:ring-[#0E1015] ${presence.badgeColor}`}
+                ></span>
               )}
               {isSelf && (
                 <button
                   type="button"
                   onClick={handleOpenEdit}
-                  className="absolute bottom-1 right-1 w-8 h-8 rounded-full bg-gradient-to-tr from-rose-500 to-purple-600 text-white flex items-center justify-center text-xs shadow-md hover:opacity-95 transition-opacity cursor-pointer"
+                  className="absolute bottom-1 right-1 w-8 h-8 rounded-full bg-emerald-500 hover:bg-emerald-400 text-black flex items-center justify-center text-xs shadow-lg ring-2 ring-white dark:ring-[#0E1015] transition-colors cursor-pointer"
                   title="Change Avatar"
                 >
                   <i className="fa-solid fa-camera"></i>
@@ -607,14 +787,25 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <button
                     type="button"
                     onClick={handleOpenEdit}
-                    className="px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 hover:bg-zinc-200 dark:hover:bg-zinc-800 text-xs font-semibold transition-colors text-zinc-900 dark:text-zinc-100 cursor-pointer"
+                    className="min-h-[38px] px-4 py-1.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-black text-xs font-bold hover:opacity-90 transition-opacity cursor-pointer"
                   >
                     Edit Profile
                   </button>
                   <button
                     type="button"
+                    onClick={() => {
+                      const url = `${window.location.origin}?user=${profileUser.username}`;
+                      navigator.clipboard?.writeText(url).catch(() => {});
+                      onShowToast(`Copied @${profileUser.username} link!`, 'success');
+                    }}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-zinc-100 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.12] border border-zinc-200 dark:border-white/10 text-xs font-semibold text-zinc-900 dark:text-zinc-100 cursor-pointer transition-colors"
+                  >
+                    Share Profile
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setShowAccountModal(true)}
-                    className="px-3.5 py-2 rounded-xl bg-zinc-100 dark:bg-zinc-800/90 hover:bg-zinc-200 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-zinc-100 dark:bg-white/[0.07] hover:bg-zinc-200 dark:hover:bg-white/[0.12] border border-zinc-200 dark:border-white/10 text-zinc-800 dark:text-zinc-200 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
                     title="Account Settings"
                   >
                     <i className="fa-solid fa-gear text-zinc-500 dark:text-zinc-400"></i>
@@ -623,7 +814,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <button
                     type="button"
                     onClick={onLogout}
-                    className="px-3.5 py-2 rounded-xl bg-red-600/12 hover:bg-red-600 text-red-500 hover:text-white border border-red-500/25 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-red-600/12 hover:bg-red-600 text-red-500 hover:text-white border border-red-500/25 text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
                     title="Log Out of NOVA"
                   >
                     <i className="fa-solid fa-arrow-right-from-bracket"></i>
@@ -643,7 +834,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         type="button"
                         data-testid="profile-message-btn"
                         onClick={() => onStartChat(profileUser)}
-                        className="px-4 py-2 rounded-xl bg-gray-100 dark:bg-gray-800 hover:bg-purple-600 hover:text-white text-xs font-semibold transition-colors flex items-center gap-1.5"
+                        className="min-h-[38px] px-4 py-1.5 rounded-xl bg-zinc-100 dark:bg-white/[0.08] hover:bg-purple-600 hover:text-white text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer"
                         title={msgPerm.allowed ? 'Send message' : lockTip}
                       >
                         <i
@@ -660,24 +851,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   <button
                     type="button"
                     onClick={handleToggleFollow}
-                    className={`px-4 py-2 rounded-xl text-xs font-semibold shadow-sm transition-colors ${
+                    className={`min-h-[38px] px-4 py-1.5 rounded-xl text-xs font-bold shadow-sm transition-colors cursor-pointer ${
                       isFollowing
-                        ? 'bg-gray-200 dark:bg-gray-800 text-gray-600 dark:text-gray-300'
+                        ? 'bg-zinc-200 dark:bg-white/[0.08] text-zinc-700 dark:text-zinc-200'
                         : (profileUser.requested || []).includes(currentUser.uid)
                         ? 'bg-purple-600/30 text-purple-300 border border-purple-500/40'
-                        : 'bg-purple-600 hover:bg-purple-700 text-white'
+                        : 'bg-emerald-500 hover:bg-emerald-400 text-black'
                     }`}
                   >
                     {isFollowing ? 'Following' : ((profileUser.requested || []).includes(currentUser.uid) ? 'Requested ⏳' : (followsMe ? 'Follow Back' : '+ Follow'))}
                   </button>
 
-                  {/* Block User button for any regular profile */}
                   {profileUser.role !== 'admin' && (
                     <button
                       type="button"
                       disabled={blockActionLoading}
                       onClick={() => handleToggleBlock(profileUser.uid, true)}
-                      className="px-3 py-2 rounded-xl bg-rose-500/10 hover:bg-rose-600 text-rose-500 hover:text-white border border-rose-500/30 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer"
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-600 text-rose-500 hover:text-white border border-rose-500/30 font-semibold text-xs flex items-center gap-1.5 transition-all cursor-pointer"
                       title="Block User (Mutual hiding)"
                     >
                       <i className="fa-solid fa-ban"></i>
@@ -685,12 +875,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     </button>
                   )}
 
-                  {/* Master Admin Delete Forever button */}
                   {currentUser.role === 'admin' && (
                     <button
                       type="button"
                       onClick={() => setAdminBanModalOpen(true)}
-                      className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-red-600/30 transition-all"
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-md shadow-red-600/30 transition-all cursor-pointer"
                       title="Master Admin: Permanently Delete & Ban Account"
                     >
                       <i className="fa-solid fa-trash-can"></i>
@@ -702,113 +891,283 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           </div>
 
-          {/* User Bio & Names */}
-          <div className="text-center sm:text-left">
-            <h2 className="text-2xl font-extrabold font-display tracking-tight text-zinc-950 dark:text-white">
-              {profileUser.fullName}
-            </h2>
+          {/* Identity + Unclipped Interactive 24h Note & Playable Song Card */}
+          <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+            <div className="text-center sm:text-left min-w-0 flex-1">
+              <h2 className="text-2xl font-extrabold font-display tracking-tight text-zinc-950 dark:text-white">
+                {profileUser.fullName}
+              </h2>
 
-            {/* Clean unboxed inline metadata (no stacked pill badges) */}
-            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1 mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
-                @{profileUser.username}
-              </span>
-              <span aria-hidden="true">·</span>
-              {(() => {
-                const presence = getUserPresenceStatus(profileUser, currentUser);
-                return (
-                  <span className="inline-flex items-center gap-1.5 font-medium">
-                    <span className={`w-1.5 h-1.5 rounded-full ${presence.badgeColor}`}></span>
-                    <span className={presence.isOnline ? 'text-emerald-600 dark:text-emerald-400' : ''}>
-                      {presence.statusText}
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1 mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                <span className="font-semibold text-zinc-900 dark:text-zinc-200">
+                  @{profileUser.username}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <span className={`w-1.5 h-1.5 rounded-full ${presence.badgeColor}`}></span>
+                  <span className={presence.isOnline ? 'text-emerald-600 dark:text-emerald-400' : ''}>
+                    {presence.statusText}
+                  </span>
+                </span>
+                {profileUser.isPrivate && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1 text-zinc-600 dark:text-zinc-300 font-medium">
+                      <i className="fa-solid fa-lock text-[10px]"></i>
+                      <span>Private</span>
                     </span>
-                  </span>
-                );
-              })()}
-              {profileUser.isPrivate && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="inline-flex items-center gap-1 text-zinc-600 dark:text-zinc-300 font-medium">
-                    <i className="fa-solid fa-lock text-[10px]"></i>
-                    <span>Private</span>
-                  </span>
-                </>
-              )}
-              {profileUser.role === 'admin' && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-semibold text-red-500">Admin</span>
-                </>
+                  </>
+                )}
+              </div>
+
+              <p className="text-xs sm:text-sm text-zinc-600 dark:text-zinc-300 mt-2.5 max-w-xl leading-relaxed">
+                {onOpenInAppUrl && profileUser.bio
+                  ? extractUrlsFromText(profileUser.bio).map((seg, sIdx) =>
+                      seg.type === 'url' ? (
+                        <button
+                          key={sIdx}
+                          type="button"
+                          onClick={() => onOpenInAppUrl(seg.value, `${profileUser.fullName} Link`)}
+                          className="underline font-semibold text-emerald-600 dark:text-emerald-400 hover:opacity-80 cursor-pointer break-all text-left"
+                        >
+                          {seg.value}
+                        </button>
+                      ) : (
+                        <React.Fragment key={sIdx}>{seg.value}</React.Fragment>
+                      )
+                    )
+                  : profileUser.bio || 'Building on NOVA Universe.'}
+              </p>
+
+              {isSelf && (
+                <div className="mt-2 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-center sm:justify-start gap-1.5">
+                  <i className="fa-solid fa-lock text-zinc-400 text-[10px]"></i>
+                  <span>Private email: <b className="text-zinc-800 dark:text-zinc-200 font-medium">{profileUser.email}</b> (Only visible to you)</span>
+                </div>
               )}
             </div>
 
-            <p className="text-xs sm:text-sm text-zinc-600 dark:text-zinc-300 mt-2.5 max-w-xl leading-relaxed">
-              {onOpenInAppUrl && profileUser.bio
-                ? extractUrlsFromText(profileUser.bio).map((seg, sIdx) =>
-                    seg.type === 'url' ? (
+            {/* Clean Non-Overlapping 24h Note & Attached Music Card */}
+            {(isSelf || activeProfileNote) && (
+              <div className="w-full md:w-72 shrink-0">
+                {activeProfileNote ? (
+                  <div
+                    data-testid="profile-note-bubble"
+                    className="rounded-2xl bg-zinc-100/90 dark:bg-white/[0.05] border border-zinc-200 dark:border-white/10 p-3 space-y-2.5 text-left"
+                  >
+                    <div className="flex items-start justify-between gap-2">
                       <button
-                        key={sIdx}
                         type="button"
-                        onClick={() => onOpenInAppUrl(seg.value, `${profileUser.fullName} Link`)}
-                        className="underline font-semibold text-purple-600 dark:text-purple-400 hover:opacity-80 cursor-pointer break-all text-left"
+                        disabled={!isSelf}
+                        onClick={() => isSelf && setShowNoteModal(true)}
+                        className={`text-left flex-1 min-w-0 ${isSelf ? 'cursor-pointer hover:opacity-85' : 'cursor-default'}`}
                       >
-                        {seg.value}
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 block">
+                          24h Note {isSelf ? '· Tap to edit' : ''}
+                        </span>
+                        <p className="text-xs font-semibold text-zinc-950 dark:text-white mt-0.5 break-words">
+                          {activeProfileNote.moodEmoji || '✨'} {activeProfileNote.text}
+                        </p>
                       </button>
-                    ) : (
-                      <React.Fragment key={sIdx}>{seg.value}</React.Fragment>
-                    )
-                  )
-                : profileUser.bio || 'Building on NOVA Universe.'}
-            </p>
+                      {isSelf && (
+                        <button
+                          type="button"
+                          onClick={() => setShowNoteModal(true)}
+                          aria-label="Edit 24h Note"
+                          className="w-7 h-7 rounded-lg bg-zinc-200/80 dark:bg-white/10 text-zinc-700 dark:text-zinc-200 flex items-center justify-center text-[11px] shrink-0 cursor-pointer"
+                        >
+                          <i className="fa-solid fa-pen"></i>
+                        </button>
+                      )}
+                    </div>
 
-            {/* Note: ONLY show email if this is the CURRENT USER themselves! Other users NEVER see it! */}
+                    {activeProfileNote.musicTrack ? (
+                      <div className="flex items-center gap-2.5 p-2 rounded-xl bg-white dark:bg-black/40 border border-zinc-200/80 dark:border-white/10">
+                        <img
+                          src={activeProfileNote.musicTrack.cover || DEFAULT_AUDIO_COVER_DATA_URI}
+                          alt={activeProfileNote.musicTrack.title}
+                          onError={(e) => {
+                            e.currentTarget.src = DEFAULT_AUDIO_COVER_DATA_URI;
+                          }}
+                          className="w-9 h-9 rounded-lg object-cover shrink-0 bg-zinc-900"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[11px] font-bold text-zinc-950 dark:text-white truncate">
+                            {activeProfileNote.musicTrack.title}
+                          </p>
+                          <p className="text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
+                            {activeProfileNote.musicTrack.artist}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="profile-note-play-btn"
+                          onClick={() => handleToggleNoteSong(activeProfileNote)}
+                          aria-label={noteSongPlaying ? 'Pause note song' : 'Play note song'}
+                          className="w-8 h-8 rounded-full bg-emerald-500 hover:bg-emerald-400 text-black flex items-center justify-center text-xs shrink-0 cursor-pointer transition-colors"
+                        >
+                          <i className={`fa-solid ${noteSongPlaying ? 'fa-pause' : 'fa-play ml-0.5'}`}></i>
+                        </button>
+                      </div>
+                    ) : activeProfileNote.musicLabel ? (
+                      <p className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold truncate">
+                        ♫ {activeProfileNote.musicLabel}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="profile-note-bubble"
+                    onClick={() => setShowNoteModal(true)}
+                    className="w-full rounded-2xl bg-zinc-100/80 dark:bg-white/[0.04] border border-dashed border-zinc-300 dark:border-white/15 hover:border-emerald-500/60 px-3.5 py-3 flex items-center gap-3 text-left cursor-pointer transition-colors group"
+                  >
+                    <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center text-sm shrink-0 group-hover:scale-105 transition-transform">
+                      <i className="fa-solid fa-music"></i>
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-zinc-900 dark:text-white">Share a 24h Note &amp; Song</p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                        Pick any track from NOVA Music
+                      </p>
+                    </div>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Stats Row with Clickable Followers/Following Breakdown */}
+          <div className="grid grid-cols-3 gap-2 sm:gap-4 mt-5 pt-4 border-t border-zinc-200/80 dark:border-white/10 text-center sm:text-left">
+            <div className="rounded-2xl bg-zinc-50 dark:bg-white/[0.03] px-3 py-2.5">
+              <span className="block font-extrabold text-lg sm:text-xl text-zinc-950 dark:text-white tabular-nums">
+                {posts.length}
+              </span>
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400 uppercase tracking-wider font-semibold">
+                Posts
+              </span>
+            </div>
+
+            <button
+              type="button"
+              data-testid="profile-followers-stat"
+              onClick={() => handleOpenBreakdown('followers')}
+              className="rounded-2xl bg-zinc-50 dark:bg-white/[0.03] hover:bg-zinc-100 dark:hover:bg-white/[0.06] px-3 py-2.5 text-center sm:text-left cursor-pointer group transition-colors"
+              title="View who follows"
+            >
+              <span className="block font-extrabold text-lg sm:text-xl text-zinc-950 dark:text-white group-hover:text-emerald-400 transition-colors tabular-nums">
+                {profileUser.followersCount || (profileUser.followers || []).length}
+              </span>
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400 group-hover:text-emerald-400 uppercase tracking-wider font-semibold transition-colors inline-flex items-center gap-1">
+                Followers <i className="fa-solid fa-chevron-right text-[9px]"></i>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="profile-following-stat"
+              onClick={() => handleOpenBreakdown('following')}
+              className="rounded-2xl bg-zinc-50 dark:bg-white/[0.03] hover:bg-zinc-100 dark:hover:bg-white/[0.06] px-3 py-2.5 text-center sm:text-left cursor-pointer group transition-colors"
+              title="View following list"
+            >
+              <span className="block font-extrabold text-lg sm:text-xl text-zinc-950 dark:text-white group-hover:text-emerald-400 transition-colors tabular-nums">
+                {profileUser.followingCount || (profileUser.following || []).length}
+              </span>
+              <span className="text-[11px] text-zinc-500 dark:text-zinc-400 group-hover:text-emerald-400 uppercase tracking-wider font-semibold transition-colors inline-flex items-center gap-1">
+                Following <i className="fa-solid fa-chevron-right text-[9px]"></i>
+              </span>
+            </button>
+          </div>
+          {/* Professional Dashboard Card */}
+          <div className="text-center sm:text-left">
             {isSelf && (
-              <div className="mt-2 text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center justify-center sm:justify-start gap-1.5">
-                <i className="fa-solid fa-lock text-zinc-400 text-[10px]"></i>
-                <span>Private email: <b className="text-zinc-800 dark:text-zinc-200 font-medium">{profileUser.email}</b> (Only visible to you)</span>
+              <div className="mt-4">
+                <button
+                  type="button"
+                  data-testid="profile-dashboard-card"
+                  onClick={() => setShowDashboardDetails((v) => !v)}
+                  className="w-full text-left rounded-2xl bg-zinc-100/90 dark:bg-zinc-900/90 border border-zinc-200/80 dark:border-zinc-800 px-4 py-3 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-xs font-bold text-zinc-950 dark:text-white">Professional dashboard</p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums mt-0.5">
+                        {formatCompactCount(dashboardStats.totalReach)} accounts reached · {dashboardStats.engagementRatePct}% engagement rate
+                      </p>
+                    </div>
+                    <i className={`fa-solid fa-chevron-${showDashboardDetails ? 'up' : 'down'} text-xs text-zinc-400`}></i>
+                  </div>
+                  {showDashboardDetails && (
+                    <div className="grid grid-cols-4 gap-2 pt-3 mt-3 border-t border-zinc-200 dark:border-zinc-800 text-center">
+                      <div>
+                        <p className="text-sm font-extrabold text-zinc-950 dark:text-white tabular-nums">{formatCompactCount(dashboardStats.totalReach)}</p>
+                        <p className="text-[10px] text-zinc-500">Reach</p>
+                      </div>
+                      <div>
+                        <p className="text-sm font-extrabold text-rose-500 tabular-nums">{formatCompactCount(dashboardStats.totalLikes)}</p>
+                        <p className="text-[10px] text-zinc-500">Likes</p>
+                      </div>
+                      <div>
+                        <p className="text-sm font-extrabold text-sky-500 tabular-nums">{formatCompactCount(dashboardStats.totalComments)}</p>
+                        <p className="text-[10px] text-zinc-500">Comments</p>
+                      </div>
+                      <div>
+                        <p className="text-sm font-extrabold text-emerald-500 tabular-nums">{formatCompactCount(dashboardStats.totalShares)}</p>
+                        <p className="text-[10px] text-zinc-500">Shares</p>
+                      </div>
+                    </div>
+                  )}
+                </button>
               </div>
             )}
 
-            {/* Stats Row with Clickable Followers/Following Breakdown */}
-            <div className="flex items-center justify-center sm:justify-start gap-8 mt-5 pt-4 border-t border-zinc-200/80 dark:border-zinc-800/80">
-              <div>
-                <span className="block font-bold text-lg text-zinc-950 dark:text-white tabular-nums">
-                  {posts.length}
-                </span>
-                <span className="text-[11px] text-zinc-500 dark:text-zinc-400 uppercase tracking-wider font-semibold">
-                  Posts
-                </span>
-              </div>
-
-              {/* Clickable Followers */}
-              <div
-                data-testid="profile-followers-stat"
-                onClick={() => handleOpenBreakdown('followers')}
-                className="cursor-pointer group"
-                title="View who follows"
-              >
-                <span className="block font-bold text-lg text-zinc-950 dark:text-white group-hover:text-rose-500 transition-colors tabular-nums">
-                  {profileUser.followersCount || (profileUser.followers || []).length}
-                </span>
-                <span className="text-[11px] text-zinc-500 dark:text-zinc-400 group-hover:text-rose-500 uppercase tracking-wider font-semibold transition-colors flex items-center gap-1">
-                  Followers <i className="fa-solid fa-chevron-right text-[9px]"></i>
-                </span>
-              </div>
-
-              {/* Clickable Following */}
-              <div
-                data-testid="profile-following-stat"
-                onClick={() => handleOpenBreakdown('following')}
-                className="cursor-pointer group"
-                title="View following list"
-              >
-                <span className="block font-bold text-lg text-zinc-950 dark:text-white group-hover:text-rose-500 transition-colors tabular-nums">
-                  {profileUser.followingCount || (profileUser.following || []).length}
-                </span>
-                <span className="text-[11px] text-zinc-500 dark:text-zinc-400 group-hover:text-rose-500 uppercase tracking-wider font-semibold transition-colors flex items-center gap-1">
-                  Following <i className="fa-solid fa-chevron-right text-[9px]"></i>
-                </span>
-              </div>
+            {/* Story Highlights Row (Screenshots #1, #2, #5) */}
+            <div className="flex items-center gap-3 overflow-x-auto pb-1 mt-5 no-scrollbar">
+              {isSelf && (
+                <button
+                  type="button"
+                  data-testid="profile-new-highlight-btn"
+                  onClick={() => setShowNewHighlightModal(true)}
+                  className="flex flex-col items-center gap-1.5 flex-shrink-0 cursor-pointer group"
+                >
+                  <span className="w-14 h-14 rounded-full border-2 border-dashed border-zinc-300 dark:border-zinc-700 flex items-center justify-center text-zinc-500 dark:text-zinc-400 group-hover:border-zinc-500 transition-colors">
+                    <i className="fa-solid fa-plus text-sm"></i>
+                  </span>
+                  <span className="text-[10px] font-medium text-zinc-600 dark:text-zinc-400">New</span>
+                </button>
+              )}
+              {highlights.map((hl) => (
+                <div key={hl.id} className="relative flex flex-col items-center gap-1.5 flex-shrink-0 group">
+                  <div className={`w-14 h-14 rounded-full p-[2px] bg-gradient-to-tr ${hl.coverGradient}`}>
+                    <div className="w-full h-full rounded-full overflow-hidden bg-zinc-900 ring-2 ring-white dark:ring-[#111115] flex items-center justify-center">
+                      {hl.coverUrl ? (
+                        <img src={hl.coverUrl} alt={hl.title} className="w-full h-full object-cover" />
+                      ) : (
+                        <span className="text-xl select-none">{hl.coverEmoji}</span>
+                      )}
+                    </div>
+                  </div>
+                  <span className="text-[10px] font-medium text-zinc-700 dark:text-zinc-300 max-w-[60px] truncate">
+                    {hl.title}
+                  </span>
+                  {isSelf && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHighlights(deleteHighlightForUser(currentUser.uid, hl.id));
+                        onShowToast('Highlight removed', 'info');
+                      }}
+                      aria-label={`Delete highlight ${hl.title}`}
+                      className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-zinc-900 text-white text-[9px] hidden group-hover:flex items-center justify-center cursor-pointer"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              ))}
+              {highlights.length === 0 && !isSelf && (
+                <p className="text-[11px] text-zinc-400">No story highlights yet.</p>
+              )}
             </div>
           </div>
         </div>
@@ -865,70 +1224,299 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </div>
       ) : (
         <>
-          {/* Posts Grid */}
-          <div className="mb-4 flex items-center justify-between">
-            <h3 className="font-bold text-xs uppercase tracking-wider text-zinc-500 dark:text-zinc-400 flex items-center gap-2 tabular-nums">
-              <i className="fa-solid fa-table-cells"></i> Posts ({posts.length})
-            </h3>
+          {/* 4-Tab Switcher (Posts / Reels / Saved / Exclusive — Screenshots #1 & #2) */}
+          <div className="mb-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-around">
+            {[
+              { id: 'posts' as const, label: `Posts (${posts.length})`, icon: 'fa-solid fa-table-cells' },
+              { id: 'reels' as const, label: `Reels (${userReels.length})`, icon: 'fa-solid fa-clapperboard' },
+              ...(isSelf
+                ? [{ id: 'saved' as const, label: `Saved (${savedPosts.length})`, icon: 'fa-regular fa-bookmark' }]
+                : []),
+              { id: 'exclusive' as const, label: 'Exclusive', icon: 'fa-solid fa-crown' }
+            ].map((tab) => {
+              const active = profileTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-testid={`profile-tab-${tab.id}`}
+                  onClick={() => setProfileTab(tab.id)}
+                  className={`flex-1 py-3 text-xs font-semibold flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer whitespace-nowrap tabular-nums ${
+                    active
+                      ? 'border-zinc-950 dark:border-white text-zinc-950 dark:text-white'
+                      : 'border-transparent text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  <i className={`${tab.icon} text-xs`}></i>
+                  <span className="hidden sm:inline">{tab.label}</span>
+                </button>
+              );
+            })}
           </div>
 
-          {posts.length === 0 ? (
-            <div className="text-center py-12 text-xs text-zinc-500 dark:text-zinc-400 bg-white dark:bg-[#111115] rounded-2xl border border-zinc-200/80 dark:border-zinc-800/80 p-6">
-              No posts shared yet.
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              {posts.map((post) => (
-                <div
-                  key={post.id}
-                  className="aspect-square rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-sm relative group cursor-pointer"
-                >
-                  {post.mediaUrl ? (
-                    post.isVideo ? (
-                      <>
+          {profileTab === 'posts' && (
+            posts.length === 0 ? (
+              <div className="text-center py-12 text-xs text-zinc-500 dark:text-zinc-400 bg-white dark:bg-[#111115] rounded-2xl border border-zinc-200/80 dark:border-zinc-800/80 p-6">
+                No posts shared yet.
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+                {posts.map((post) => (
+                  <div
+                    key={post.id}
+                    className="aspect-square rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-sm relative group cursor-pointer"
+                  >
+                    {post.mediaUrl ? (
+                      post.isVideo ? (
+                        <>
+                          <EditedMediaStage
+                            compact
+                            mediaEdit={post.mediaEdit}
+                            filter={post.filter}
+                            src={post.mediaUrl}
+                            isVideo
+                            controls={false}
+                            muted
+                            playsInline
+                            preload="metadata"
+                            className="w-full h-full"
+                          />
+                          <span className="absolute top-2 right-2 z-20 w-7 h-7 rounded-full bg-black/70 text-white flex items-center justify-center text-[11px]">
+                            <i className="fa-solid fa-play"></i>
+                          </span>
+                        </>
+                      ) : (
                         <EditedMediaStage
                           compact
                           mediaEdit={post.mediaEdit}
                           filter={post.filter}
                           src={post.mediaUrl}
-                          isVideo
-                          controls={false}
-                          muted
-                          playsInline
-                          preload="metadata"
+                          alt={post.content}
                           className="w-full h-full"
                         />
-                        <span className="absolute top-2 right-2 z-20 w-7 h-7 rounded-full bg-black/70 text-white flex items-center justify-center text-[11px]">
-                          <i className="fa-solid fa-play"></i>
-                        </span>
-                      </>
+                      )
                     ) : (
+                      <div className="w-full h-full p-4 bg-gradient-to-br from-zinc-900 to-zinc-800 flex flex-col justify-between text-left">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Post</span>
+                        <p className="text-xs text-zinc-100 font-medium line-clamp-4 leading-relaxed">
+                          {post.content || 'Shared update'}
+                        </p>
+                        <span className="text-[10px] text-zinc-500">
+                          {post.song ? `♫ ${post.song.title}` : ''}
+                        </span>
+                      </div>
+                    )}
+                    <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-4 text-white font-bold text-xs tabular-nums">
+                      <span><i className="fa-solid fa-heart"></i> {(post.likes || []).length}</span>
+                      <span><i className="fa-solid fa-comment"></i> {(post.comments || []).length}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {profileTab === 'reels' && (
+            userReels.length === 0 ? (
+              <div className="text-center py-12 text-xs text-zinc-500 dark:text-zinc-400 bg-white dark:bg-[#111115] rounded-2xl border border-zinc-200/80 dark:border-zinc-800/80 p-6">
+                No reels published yet.
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+                {userReels.map((rl) => (
+                  <button
+                    key={rl.id}
+                    type="button"
+                    onClick={() => onOpenReel?.(rl.id)}
+                    className="aspect-[9/16] rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-200 dark:border-zinc-800 relative group cursor-pointer text-left"
+                  >
+                    <EditedMediaStage
+                      compact
+                      mediaEdit={rl.mediaEdit}
+                      filter={rl.filter}
+                      src={rl.videoUrl}
+                      isVideo
+                      controls={false}
+                      muted
+                      playsInline
+                      preload="metadata"
+                      className="w-full h-full"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
+                    <span className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/60 text-white text-[10px] flex items-center justify-center">
+                      <i className="fa-solid fa-play ml-0.5"></i>
+                    </span>
+                    <div className="absolute inset-x-2.5 bottom-2.5 text-white">
+                      <p className="text-[11px] font-semibold truncate">{rl.caption || 'Reel'}</p>
+                      <p className="text-[10px] text-white/80 tabular-nums">
+                        <i className="fa-solid fa-heart text-rose-400 mr-1"></i>
+                        {(rl.likes || []).length}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )
+          )}
+
+          {profileTab === 'saved' && isSelf && (
+            savedPosts.length === 0 ? (
+              <div className="text-center py-12 text-xs text-zinc-500 dark:text-zinc-400 bg-white dark:bg-[#111115] rounded-2xl border border-zinc-200/80 dark:border-zinc-800/80 p-6">
+                Tap the bookmark icon on any feed post to save it here.
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
+                {savedPosts.map((sp) => (
+                  <div
+                    key={sp.id}
+                    className="aspect-square rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-200 dark:border-zinc-800 relative group"
+                  >
+                    {sp.mediaUrl ? (
                       <EditedMediaStage
                         compact
-                        mediaEdit={post.mediaEdit}
-                        filter={post.filter}
-                        src={post.mediaUrl}
-                        alt={post.content}
+                        mediaEdit={sp.mediaEdit}
+                        filter={sp.filter}
+                        src={sp.mediaUrl}
+                        isVideo={sp.isVideo}
+                        controls={false}
+                        muted
+                        playsInline
+                        preload="metadata"
                         className="w-full h-full"
                       />
-                    )
-                  ) : (
-                    <div className="w-full h-full p-4 bg-gradient-to-br from-zinc-900 to-zinc-800 flex flex-col justify-between text-left">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Post</span>
-                      <p className="text-xs text-zinc-100 font-medium line-clamp-4 leading-relaxed">
-                        {post.content || 'Shared update'}
-                      </p>
-                      <span className="text-[10px] text-zinc-500">
-                        {post.song ? `♫ ${post.song.title}` : ''}
-                      </span>
-                    </div>
-                  )}
-                  <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-4 text-white font-bold text-xs tabular-nums">
-                    <span><i className="fa-solid fa-heart"></i> {(post.likes || []).length}</span>
-                    <span><i className="fa-solid fa-comment"></i> {(post.comments || []).length}</span>
+                    ) : (
+                      <div className="w-full h-full p-4 bg-gradient-to-br from-zinc-900 to-zinc-800 flex flex-col justify-between">
+                        <span className="text-[10px] text-zinc-400">Saved · @{sp.authorUsername}</span>
+                        <p className="text-xs text-white line-clamp-4">{sp.content}</p>
+                      </div>
+                    )}
+                    <span className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/65 text-white text-[10px] flex items-center justify-center">
+                      <i className="fa-solid fa-bookmark"></i>
+                    </span>
                   </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {profileTab === 'exclusive' && (
+            <div className="rounded-3xl bg-white dark:bg-[#111115] border border-zinc-200/80 dark:border-zinc-800 p-8 text-center space-y-3">
+              <div className="w-14 h-14 rounded-2xl bg-amber-500/15 text-amber-500 mx-auto flex items-center justify-center text-2xl">
+                <i className={`fa-solid ${isSelf || isSubscribedToCreator ? 'fa-crown' : 'fa-lock'}`}></i>
+              </div>
+              <h3 className="text-base font-bold text-zinc-950 dark:text-white">
+                {isSelf
+                  ? 'Subscriber-only space'
+                  : isSubscribedToCreator
+                  ? `Subscribed to @${profileUser.username}`
+                  : 'Subscribers only'}
+              </h3>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-sm mx-auto leading-relaxed">
+                {isSelf
+                  ? 'Early drops, close-circle stories, and behind-the-scenes posts appear here for your subscribers.'
+                  : isSubscribedToCreator
+                  ? 'You have unlocked creator perks and early-access notifications for this profile.'
+                  : `Support @${profileUser.username} to unlock exclusive posts, early releases, and subscriber badges.`}
+              </p>
+              {!isSelf && (
+                <button
+                  type="button"
+                  data-testid="profile-subscribe-btn"
+                  onClick={() => {
+                    const next = toggleCreatorSubscription(currentUser.uid, targetUid);
+                    setSubscribedCreators(next);
+                    onShowToast(
+                      next.includes(targetUid)
+                        ? `Subscribed to @${profileUser.username}!`
+                        : `Unsubscribed from @${profileUser.username}`,
+                      'success'
+                    );
+                  }}
+                  className={`px-6 py-2.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                    isSubscribedToCreator
+                      ? 'bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200'
+                      : 'bg-sky-500 hover:bg-sky-600 text-white shadow-sm'
+                  }`}
+                >
+                  {isSubscribedToCreator ? 'Subscribed ✓' : 'Subscribe'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Modals for Notes & New Highlight */}
+          {showNoteModal && (
+            <NoteBubbleModal
+              currentUser={currentUser}
+              existingNote={activeNotes[currentUser.uid] || null}
+              onClose={() => setShowNoteModal(false)}
+              onUpdated={setActiveNotes}
+              onShowToast={onShowToast}
+            />
+          )}
+
+          {showNewHighlightModal && (
+            <div
+              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+              onClick={() => setShowNewHighlightModal(false)}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-sm rounded-3xl bg-white dark:bg-[#121318] border border-zinc-200 dark:border-zinc-800 p-5 space-y-4 shadow-2xl"
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-zinc-900 dark:text-white">New Story Highlight</h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowNewHighlightModal(false)}
+                    className="w-7 h-7 rounded-full hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 flex items-center justify-center cursor-pointer"
+                  >
+                    <i className="fa-solid fa-xmark"></i>
+                  </button>
                 </div>
-              ))}
+                <input
+                  type="text"
+                  maxLength={20}
+                  value={newHighlightTitle}
+                  onChange={(e) => setNewHighlightTitle(e.target.value)}
+                  placeholder="Title (e.g. Travel, Music, About)"
+                  className="w-full rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 px-3.5 py-2.5 text-sm text-zinc-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  autoFocus
+                />
+                <div className="flex items-center justify-between gap-2">
+                  {HIGHLIGHT_PRESETS.map((p, i) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setNewHighlightPresetIdx(i)}
+                      className={`w-10 h-10 rounded-full bg-gradient-to-tr ${p.gradient} flex items-center justify-center text-base cursor-pointer transition-transform ${
+                        newHighlightPresetIdx === i ? 'scale-110 ring-2 ring-white shadow-md' : 'opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      {p.emoji}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const preset = HIGHLIGHT_PRESETS[newHighlightPresetIdx];
+                    const updated = saveHighlightForUser(currentUser.uid, {
+                      title: newHighlightTitle.trim() || 'Highlight',
+                      coverEmoji: preset.emoji,
+                      coverGradient: preset.gradient,
+                      storyIds: []
+                    });
+                    setHighlights(updated);
+                    setNewHighlightTitle('');
+                    setShowNewHighlightModal(false);
+                    onShowToast('Highlight added to your profile!', 'success');
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 text-xs font-bold cursor-pointer"
+                >
+                  Save Highlight
+                </button>
+              </div>
             </div>
           )}
         </>

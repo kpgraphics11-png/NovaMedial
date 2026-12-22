@@ -168,12 +168,35 @@ export function primeCallMediaStream(callId: string, type: 'voice' | 'video'): v
   const promise: Promise<MediaStream | null> = (async () => {
     try {
       if (type === 'video') {
-        return await navigator.mediaDevices.getUserMedia({
-          audio: hdAudio,
-          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }
-        });
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            audio: hdAudio,
+            video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }
+          });
+        } catch {
+          try {
+            return await navigator.mediaDevices.getUserMedia({
+              audio: true,
+              video: { facingMode: 'user' }
+            });
+          } catch {
+            try {
+              return await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+            } catch {
+              try {
+                return await navigator.mediaDevices.getUserMedia({ audio: hdAudio, video: false });
+              } catch {
+                return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+              }
+            }
+          }
+        }
       }
-      return await navigator.mediaDevices.getUserMedia({ audio: hdAudio, video: false });
+      try {
+        return await navigator.mediaDevices.getUserMedia({ audio: hdAudio, video: false });
+      } catch {
+        return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      }
     } catch {
       return null;
     }

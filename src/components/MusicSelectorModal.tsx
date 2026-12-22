@@ -3,6 +3,7 @@ import { MusicTrack } from '../types/index.ts';
 import { INDIAN_MUSIC_CATALOG, resolveProxiedMusicUrl } from '../utils/musicLibrary.ts';
 import { api } from '../services/api.ts';
 import { clampAudioSnippetBounds, DEFAULT_AUDIO_COVER_DATA_URI, formatAttachedSongLabel, formatMusicTime, isFullLengthTrack, matchesArtistFilter, matchesMusicSearchQuery, normalizeMusicSearchQuery } from '../utils/socialLogic.ts';
+import { isSingleMusicTrack, sanitizeDisplaySongTitle } from '../utils/ytMusicCatalog.ts';
 import { useBackInterceptor } from '../utils/backNavigation.ts';
 
 interface MusicSelectorModalProps {
@@ -249,6 +250,10 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
     customCurrentTrack ? [customCurrentTrack, ...INDIAN_MUSIC_CATALOG] : INDIAN_MUSIC_CATALOG
   );
   const [liveResults, setLiveResults] = useState<MusicTrack[]>([]);
+  const [liveFeedTracks, setLiveFeedTracks] = useState<MusicTrack[]>([]);
+  const [livePage, setLivePage] = useState<number>(1);
+  const [liveHasMore, setLiveHasMore] = useState<boolean>(false);
+  const [isLoadingMoreLive, setIsLoadingMoreLive] = useState<boolean>(false);
   const [serverTracks, setServerTracks] = useState<MusicTrack[]>([]);
   const [serverTotalTracks, setServerTotalTracks] = useState<number>(INDIAN_MUSIC_CATALOG.length);
   const [serverFilteredTotal, setServerFilteredTotal] = useState<number>(INDIAN_MUSIC_CATALOG.length);
@@ -364,10 +369,13 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
           limit: 120
         });
         if (cancelled) return;
-        const normalized: MusicTrack[] = (res.tracks || []).map((t: any) => ({
-          ...t,
-          cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
-        }));
+        const normalized: MusicTrack[] = (res.tracks || [])
+          .filter((t: any) => isSingleMusicTrack(t))
+          .map((t: any) => ({
+            ...t,
+            title: sanitizeDisplaySongTitle(t.title),
+            cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
+          }));
         if (normalized.length > 0 || res.totalTracks > 0) {
           setServerTracks(normalized);
           setServerTotalTracks(res.totalTracks || INDIAN_MUSIC_CATALOG.length);
@@ -385,11 +393,45 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
     };
   }, [isOpen, selectedGenre, selectedArtist, searchQuery]);
 
+  // Load live trending feed when modal opens with empty query so full live library is ready immediately
+  useEffect(() => {
+    if (!isOpen) return;
+    if (searchQuery.trim().length >= 2 || selectedArtist.trim().length >= 2) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const feed = await api.getMusifyFeed({
+          genre: selectedGenre === 'custom' ? 'all' : selectedGenre,
+          limit: 72
+        });
+        if (cancelled) return;
+        const normalized: MusicTrack[] = (feed.tracks || [])
+          .filter((t: any) => isSingleMusicTrack(t))
+          .map((t: any) => ({
+            ...t,
+            title: sanitizeDisplaySongTitle(t.title),
+            cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
+          }));
+        setLiveFeedTracks(normalized);
+        if (feed.totalCatalog > 0) {
+          setServerTotalTracks(prev => Math.max(prev, feed.totalCatalog));
+        }
+      } catch {
+        // Keep catalog intact when offline
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, selectedGenre, searchQuery, selectedArtist]);
+
   // Live online search across full-length Indian, Punjabi, Haryanvi, Tollywood & global tracks
   useEffect(() => {
     const q = (searchQuery.trim() || selectedArtist.trim());
     if (q.length < 2) {
       setLiveResults([]);
+      setLivePage(1);
+      setLiveHasMore(false);
       setIsSearchingOnline(false);
       return;
     }
@@ -398,16 +440,28 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
     let cancelled = false;
     const timer = setTimeout(async () => {
       try {
-        const fetched = await api.searchMusic(normalizeMusicSearchQuery(q));
+        const fetched = await api.searchMusic(normalizeMusicSearchQuery(q), 1);
         if (!cancelled) {
-          setLiveResults(fetched);
+          const normalized = fetched
+            .filter((t: any) => isSingleMusicTrack(t))
+            .map((t: any) => ({
+              ...t,
+              title: sanitizeDisplaySongTitle(t.title),
+              cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
+            }));
+          setLiveResults(normalized);
+          setLivePage(1);
+          setLiveHasMore(normalized.length >= 15);
         }
       } catch {
-        if (!cancelled) setLiveResults([]);
+        if (!cancelled) {
+          setLiveResults([]);
+          setLiveHasMore(false);
+        }
       } finally {
         if (!cancelled) setIsSearchingOnline(false);
       }
-    }, 300);
+    }, 260);
 
     return () => {
       cancelled = true;
@@ -421,15 +475,20 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Combine custom uploaded tracks + server 26,000+ catalog + curated local catalog + live search cleanly without duplicates
+  // Combine custom uploaded tracks + live songs + server 26,000+ catalog + curated local catalog cleanly without duplicates
+  const isActivelySearching = searchQuery.trim().length >= 2 || selectedArtist.trim().length >= 2;
   const combinedTracks: MusicTrack[] = [];
   const seenKeys = new Set<string>();
   const seenIds = new Set<string>();
-  const pushUniqueTrack = (track: MusicTrack) => {
+  const liveIdSet = new Set<string>();
+  const pushUniqueTrack = (track: MusicTrack, isLiveSource: boolean = false) => {
     const key = `${track.title.toLowerCase()}__${track.artist.toLowerCase()}`;
     if (seenIds.has(track.id) || seenKeys.has(key)) return;
     seenIds.add(track.id);
     seenKeys.add(key);
+    if (isLiveSource || track.id.startsWith('nm_') || String(track.url || '').startsWith('nova-ref://')) {
+      liveIdSet.add(track.id);
+    }
     combinedTracks.push(track);
   };
 
@@ -438,51 +497,100 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
       pushUniqueTrack(t);
     }
   }
+  if (isActivelySearching && liveResults.length > 0) {
+    for (const t of liveResults) {
+      pushUniqueTrack(t, true);
+    }
+  } else if (!isActivelySearching && liveFeedTracks.length > 0) {
+    for (const t of liveFeedTracks) {
+      pushUniqueTrack(t, true);
+    }
+  }
   for (const t of serverTracks) {
     pushUniqueTrack(t);
   }
   for (const t of catalog) {
     pushUniqueTrack(t);
   }
-  if ((searchQuery.trim().length >= 2 || selectedArtist.trim().length >= 2) && liveResults.length > 0) {
-    for (const t of liveResults) {
-      pushUniqueTrack(t);
-    }
-  }
 
   const handleLoadMoreTracks = async () => {
     setVisibleLimit(v => v + 150);
-    if (!serverHasMore || isLoadingMoreCatalog) return;
-    setIsLoadingMoreCatalog(true);
-    try {
-      const trimmedQ = searchQuery.trim();
-      const res = await api.getMusicCatalog({
-        genre: selectedGenre === 'custom' ? 'all' : selectedGenre,
-        artist: selectedArtist,
-        q: trimmedQ ? normalizeMusicSearchQuery(trimmedQ) : '',
-        offset: serverTracks.length,
-        limit: 150
-      });
-      const normalized: MusicTrack[] = (res.tracks || []).map((t: any) => ({
-        ...t,
-        cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
-      }));
-      if (normalized.length > 0) {
-        setServerTracks(prev => {
-          const existingIds = new Set(prev.map(x => x.id));
-          return [...prev, ...normalized.filter(x => !existingIds.has(x.id))];
-        });
-      }
-      setServerFilteredTotal(res.filteredTotal ?? serverFilteredTotal);
-      setServerHasMore(Boolean(res.hasMore));
-    } catch {
-      // ignore network error; local slice still expands
-    } finally {
-      setIsLoadingMoreCatalog(false);
+    const activeQ = (searchQuery.trim() || selectedArtist.trim());
+    const tasks: Promise<void>[] = [];
+
+    if (activeQ.length >= 2 && liveHasMore && !isLoadingMoreLive) {
+      setIsLoadingMoreLive(true);
+      const nextPage = livePage + 1;
+      tasks.push(
+        api
+          .searchMusic(normalizeMusicSearchQuery(activeQ), nextPage)
+          .then((fetched) => {
+            const normalized: MusicTrack[] = fetched.map((t: any) => ({
+              ...t,
+              cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
+            }));
+            if (normalized.length > 0) {
+              setLiveResults(prev => {
+                const existingIds = new Set(prev.map(x => x.id));
+                return [...prev, ...normalized.filter(x => !existingIds.has(x.id))];
+              });
+            }
+            setLivePage(nextPage);
+            setLiveHasMore(normalized.length >= 15);
+          })
+          .catch(() => {
+            setLiveHasMore(false);
+          })
+          .finally(() => {
+            setIsLoadingMoreLive(false);
+          })
+      );
     }
+
+    if (serverHasMore && !isLoadingMoreCatalog) {
+      setIsLoadingMoreCatalog(true);
+      const trimmedQ = searchQuery.trim();
+      tasks.push(
+        api
+          .getMusicCatalog({
+            genre: selectedGenre === 'custom' ? 'all' : selectedGenre,
+            artist: selectedArtist,
+            q: trimmedQ ? normalizeMusicSearchQuery(trimmedQ) : '',
+            offset: serverTracks.length,
+            limit: 150
+          })
+          .then((res) => {
+            const normalized: MusicTrack[] = (res.tracks || []).map((t: any) => ({
+              ...t,
+              cover: t.cover || DEFAULT_AUDIO_COVER_DATA_URI
+            }));
+            if (normalized.length > 0) {
+              setServerTracks(prev => {
+                const existingIds = new Set(prev.map(x => x.id));
+                return [...prev, ...normalized.filter(x => !existingIds.has(x.id))];
+              });
+            }
+            setServerFilteredTotal(res.filteredTotal ?? serverFilteredTotal);
+            setServerHasMore(Boolean(res.hasMore));
+          })
+          .catch(() => {
+            // ignore network error; local slice still expands
+          })
+          .finally(() => {
+            setIsLoadingMoreCatalog(false);
+          })
+      );
+    }
+
+    await Promise.all(tasks);
   };
 
   const filteredTracks = combinedTracks.filter(track => {
+    const isLiveHit = isActivelySearching && liveIdSet.has(track.id);
+    if (isLiveHit) {
+      // Never hide matching live API results behind strict local genre/substring filters
+      return true;
+    }
     const matchesGenre =
       selectedGenre === 'all' ||
       (selectedGenre === 'phonk'
@@ -523,9 +631,9 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
     snippetBoundsRef.current = { start: range.start, end: range.end, full: fullMode };
     setPlaybackCurrentSec(range.start);
 
-    const primaryUrl = track.url;
-    const proxyUrl = resolveProxiedMusicUrl(primaryUrl);
-    let usedProxy = false;
+    const proxyUrl = resolveProxiedMusicUrl(track.url, track.title, track.artist);
+    const primaryUrl = track.url.startsWith('nova-ref://') ? (proxyUrl || track.url) : track.url;
+    let usedProxy = primaryUrl === proxyUrl;
 
     const audio = new Audio(primaryUrl);
     audio.preload = 'auto';
@@ -831,12 +939,16 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
               1800
             ));
 
+    const resolvedConfirmUrl = trackToUse.url.startsWith('nova-ref://')
+      ? (resolveProxiedMusicUrl(trackToUse.url, trackToUse.title, trackToUse.artist) || trackToUse.url)
+      : trackToUse.url;
+
     onSelectMusic({
       id: trackToUse.id,
       title: trackToUse.title,
       artist: trackToUse.artist,
       genre: trackToUse.genre,
-      url: trackToUse.url,
+      url: resolvedConfirmUrl,
       cover: trackToUse.cover,
       coverUrl: trackToUse.cover,
       snippetStart: finalRange.start,
@@ -884,7 +996,7 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
               <h3 className="font-extrabold text-sm sm:text-base text-gray-900 dark:text-white flex items-center gap-1.5 truncate">
                 <span className="truncate">Choose Song</span>
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-bold flex-shrink-0">
-                  {Math.max(combinedTracks.length, serverTotalTracks).toLocaleString()}+ TRACKS
+                  {Math.max(combinedTracks.length, serverTotalTracks).toLocaleString()}+ &amp; LIVE
                 </span>
               </h3>
               <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
@@ -1117,6 +1229,12 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
                           <span className={`text-[9px] font-bold px-1.5 py-0.2 rounded ${full ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300' : 'bg-gray-500/15 text-gray-400'}`}>
                             {formatMusicTime(dur)} {full ? '• FULL' : '• CLIP'}
                           </span>
+                          {(track.id.startsWith('nm_') || String(track.url || '').startsWith('nova-ref://')) && (
+                            <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-cyan-500/15 text-cyan-600 dark:text-cyan-300 inline-flex items-center gap-1">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                              LIVE
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1159,17 +1277,19 @@ export const MusicSelectorModal: React.FC<MusicSelectorModalProps> = ({
                   </div>
                 );
               })}
-              {(filteredTracks.length > visibleLimit || serverHasMore) && (
+              {(filteredTracks.length > visibleLimit || serverHasMore || liveHasMore) && (
                 <div className="py-3 flex justify-center">
                   <button
                     type="button"
                     data-testid="load-more-songs-btn"
                     onClick={handleLoadMoreTracks}
-                    disabled={isLoadingMoreCatalog}
+                    disabled={isLoadingMoreCatalog || isLoadingMoreLive}
                     className="px-4 py-2 rounded-xl bg-purple-600/15 hover:bg-purple-600 text-purple-600 dark:text-purple-300 hover:text-white text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
                   >
-                    {isLoadingMoreCatalog
+                    {isLoadingMoreCatalog || isLoadingMoreLive
                       ? 'Loading more songs...'
+                      : liveHasMore
+                      ? 'Load More Songs (Live + Library)'
                       : `Load More Songs (${Math.max(
                           filteredTracks.length - visibleLimit,
                           Math.max(0, serverFilteredTotal - serverTracks.length)

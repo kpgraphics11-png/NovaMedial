@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Post, Story, Reel, User, PostLiker, MusicTrack, DownloadRequestItem, MediaEditConfig, SongTimelineSegment } from '../types/index.ts';
 import { api } from '../services/api.ts';
+import { realtime } from '../services/realtime.ts';
 import { MusicSelectorModal } from './MusicSelectorModal.tsx';
 import { MultiSongTimelineEditor } from './MultiSongTimelineEditor.tsx';
 import { ShareContentModal, ShareableContentPayload } from './ShareContentModal.tsx';
@@ -37,6 +38,20 @@ import { MediaFilterSelector } from './MediaFilterSelector.tsx';
 import { SmartVideo } from './SmartVideo.tsx';
 import { VideoTrimmerControl } from './VideoTrimmerControl.tsx';
 import { DEFAULT_MEDIA_TRANSFORM } from '../utils/mediaEditor.ts';
+import { NoteBubbleModal } from './NoteBubbleModal.tsx';
+import { StoryStickerOverlay } from './StoryStickerOverlay.tsx';
+import {
+  attachStickerDraft,
+  getAllActiveNotes,
+  getRepostedPostIds,
+  getSavedPostIds,
+  saveStoryStickersLocal,
+  setAllActiveNotesCache,
+  STICKER_DRAWER_ITEMS,
+  toggleRepostPost,
+  toggleSavedPost
+} from '../utils/superAppFeatures.ts';
+import type { ProfileNote, StorySticker, StoryStickerKind } from '../types/index.ts';
 
 interface FeedViewProps {
   currentUser: User;
@@ -54,7 +69,6 @@ interface FeedViewProps {
   onOpenCreatePost?: () => void;
   onNavigate?: (tab: string) => void;
   onOpenInAppUrl?: (url: string, title?: string) => void;
-  onOpenWhatsAppInsideNova?: (phone?: string, text?: string) => void;
   onPostCreated: (post: Post) => void;
   onPostUpdated: (post: Post) => void;
   onPostDeleted: (postId: string) => void;
@@ -78,7 +92,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
   onOpenCreatePost,
   onNavigate,
   onOpenInAppUrl,
-  onOpenWhatsAppInsideNova,
   onPostCreated,
   onPostUpdated,
   onPostDeleted,
@@ -136,6 +149,71 @@ export const FeedView: React.FC<FeedViewProps> = ({
   const [storyDurationSec, setStoryDurationSec] = useState<number>(15);
   const [storyUseFullLength, setStoryUseFullLength] = useState<boolean>(false);
   const [showStoryMusicModal, setShowStoryMusicModal] = useState(false);
+
+  // Super-app features: 24h Notes, Saved/Bookmarks, Reposts, Story Stickers & Close Friends
+  const [activeNotes, setActiveNotes] = useState<Record<string, ProfileNote>>(() => getAllActiveNotes());
+  const storyBlobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getNotes()
+      .then((notesMap) => {
+        if (!active || !notesMap) return;
+        setActiveNotes(setAllActiveNotesCache(notesMap));
+      })
+      .catch(() => {});
+
+    const unsub = realtime.subscribe((evt) => {
+      if (!active || evt?.type !== 'notes:updated' || !evt.uid) return;
+      setActiveNotes((prev) => {
+        const next = { ...prev };
+        if (evt.note) {
+          next[evt.uid] = evt.note as ProfileNote;
+        } else {
+          delete next[evt.uid];
+        }
+        return setAllActiveNotesCache(next);
+      });
+    });
+
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [currentUser.uid]);
+
+  useEffect(() => {
+    const nextUrl = storyMedia?.url && storyMedia.url.startsWith('blob:') ? storyMedia.url : null;
+    if (storyBlobUrlRef.current && storyBlobUrlRef.current !== nextUrl) {
+      URL.revokeObjectURL(storyBlobUrlRef.current);
+    }
+    storyBlobUrlRef.current = nextUrl;
+  }, [storyMedia?.url]);
+
+  useEffect(() => {
+    return () => {
+      if (storyBlobUrlRef.current) {
+        URL.revokeObjectURL(storyBlobUrlRef.current);
+        storyBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+  const [showNoteModal, setShowNoteModal] = useState(false);
+  const [savedPostIds, setSavedPostIds] = useState<string[]>(() => getSavedPostIds(currentUser.uid));
+  const [repostedPostIds, setRepostedPostIds] = useState<string[]>(() => getRepostedPostIds(currentUser.uid));
+  const [translatedPostIds, setTranslatedPostIds] = useState<Record<string, boolean>>({});
+  const [storyStickersDraft, setStoryStickersDraft] = useState<StorySticker[]>([]);
+  const [showStickerDrawer, setShowStickerDrawer] = useState(false);
+  const [stickerKindDraft, setStickerKindDraft] = useState<StoryStickerKind>('poll');
+  const [stickerLabelDraft, setStickerLabelDraft] = useState('');
+  const [stickerOptA, setStickerOptA] = useState('YES');
+  const [stickerOptB, setStickerOptB] = useState('NO');
+  const [stickerOptC, setStickerOptC] = useState('Option C');
+  const [stickerCorrectIdx, setStickerCorrectIdx] = useState(0);
+  const [stickerHours, setStickerHours] = useState(24);
+  const [stickerLinkUrl, setStickerLinkUrl] = useState('');
+  const [storyIsCloseFriends, setStoryIsCloseFriends] = useState(false);
 
   // Auto-playing & interactive Music playback for posts (single or multi-song timeline)
   const [playingSongPostId, setPlayingSongPostId] = useState<string | null>(null);
@@ -831,9 +909,18 @@ export const FeedView: React.FC<FeedViewProps> = ({
         mediaEdit: storyMediaEdit,
         durationSec: finalDurationSec,
         song: normalizedStorySong,
-        songSegments: storySongSegments.length > 0 ? storySongSegments : null
+        songSegments: storySongSegments.length > 0 ? storySongSegments : null,
+        ...(storyStickersDraft.length > 0 ? { stickers: storyStickersDraft } : {}),
+        ...(storyIsCloseFriends ? { isCloseFriends: true } : {})
+      } as any);
+      if (storyStickersDraft.length > 0 && created?.id) {
+        saveStoryStickersLocal(created.id, storyStickersDraft);
+      }
+      onStoryCreated({
+        ...created,
+        ...(storyStickersDraft.length > 0 ? { stickers: storyStickersDraft } : {}),
+        ...(storyIsCloseFriends ? { isCloseFriends: true } : {})
       });
-      onStoryCreated(created);
       setShowCreateStory(false);
       setStoryMedia(null);
       setStoryVideoDurationHint(undefined);
@@ -845,12 +932,17 @@ export const FeedView: React.FC<FeedViewProps> = ({
       setStorySongSegments([]);
       setStoryDurationSec(15);
       setStoryUseFullLength(false);
+      setStoryStickersDraft([]);
+      setShowStickerDrawer(false);
+      setStoryIsCloseFriends(false);
       onShowToast(
         storySongSegments.length > 0
-          ? `Story published with ${storySongSegments.length}-song mix (${finalDurationSec}s)! 🎶`
+          ? `Story published with ${storySongSegments.length}-song mix (${finalDurationSec}s)!`
           : normalizedStorySong?.isFullSong
-          ? `Story published (${formatAttachedSongLabel(normalizedStorySong)})! 🎶`
-          : `Story published (${finalDurationSec}s)! 🎶`,
+          ? `Story published (${formatAttachedSongLabel(normalizedStorySong)})!`
+          : storyIsCloseFriends
+          ? `Shared to Close Friends (${finalDurationSec}s)!`
+          : `Story published (${finalDurationSec}s)!`,
         'success'
       );
     } catch (err: any) {
@@ -891,86 +983,118 @@ export const FeedView: React.FC<FeedViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1 no-scrollbar">
-              {/* Create Story Card */}
-              <button
-                type="button"
-                onClick={() => setShowCreateStory(true)}
-                className="relative flex-shrink-0 w-[92px] h-[148px] rounded-2xl overflow-hidden bg-zinc-100 dark:bg-[#18181D] border border-zinc-200/80 dark:border-zinc-800 group cursor-pointer text-left"
-              >
-                <img
-                  src={currentUser.avatar}
-                  alt="My Story"
-                  className="w-full h-[98px] object-cover group-hover:scale-105 transition-transform duration-300"
-                />
-                <div className="absolute left-1/2 -translate-x-1/2 top-[84px] w-7 h-7 rounded-full bg-gradient-to-tr from-rose-500 via-fuchsia-500 to-indigo-500 text-white flex items-center justify-center text-xs ring-2 ring-white dark:ring-[#18181D] shadow-md">
-                  <i className="fa-solid fa-plus text-[10px]"></i>
-                </div>
-                <div className="absolute inset-x-0 bottom-0 h-[50px] flex items-end justify-center pb-2 px-1">
-                  <span className="text-[11px] font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                    Create Story
-                  </span>
-                </div>
-              </button>
+            <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1 pt-4 no-scrollbar">
+              {/* Create Story Card + Floating 24h Note Bubble */}
+              <div className="relative flex-shrink-0 w-[92px]">
+                <button
+                  type="button"
+                  data-testid="feed-note-bubble-btn"
+                  onClick={() => setShowNoteModal(true)}
+                  className="absolute -top-4 left-1/2 -translate-x-1/2 z-20 max-w-[92px] px-2 py-0.5 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 shadow-md text-[10px] font-semibold text-zinc-800 dark:text-zinc-100 truncate cursor-pointer hover:scale-105 transition-transform"
+                  title="Share a 24h status note"
+                >
+                  {activeNotes[currentUser.uid]
+                    ? `${activeNotes[currentUser.uid].moodEmoji || ''} ${activeNotes[currentUser.uid].text}`
+                    : '+ Note'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateStory(true)}
+                  className="relative w-[92px] h-[148px] rounded-2xl overflow-hidden bg-zinc-100 dark:bg-[#18181D] border border-zinc-200/80 dark:border-zinc-800 group cursor-pointer text-left"
+                >
+                  <img
+                    src={currentUser.avatar}
+                    alt="My Story"
+                    className="w-full h-[98px] object-cover group-hover:scale-105 transition-transform duration-300"
+                  />
+                  <div className="absolute left-1/2 -translate-x-1/2 top-[84px] w-7 h-7 rounded-full bg-gradient-to-tr from-rose-500 via-fuchsia-500 to-indigo-500 text-white flex items-center justify-center text-xs ring-2 ring-white dark:ring-[#18181D] shadow-md">
+                    <i className="fa-solid fa-plus text-[10px]"></i>
+                  </div>
+                  <div className="absolute inset-x-0 bottom-0 h-[50px] flex items-end justify-center pb-2 px-1">
+                    <span className="text-[11px] font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                      Create Story
+                    </span>
+                  </div>
+                </button>
+              </div>
 
               {/* Active Stories Preview Cards */}
-              {visibleStories.map((story, idx) => (
-                <div
-                  role="button"
-                  tabIndex={0}
-                  key={story.id}
-                  onClick={() => {
-                    const origIdx = stories.findIndex((s) => s.id === story.id);
-                    onOpenStoryViewer(origIdx >= 0 ? origIdx : idx);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
+              {visibleStories.map((story, idx) => {
+                const storyNote = activeNotes[story.authorId];
+                const ringClass = story.isCloseFriends
+                  ? 'bg-gradient-to-tr from-emerald-400 via-emerald-500 to-teal-400'
+                  : 'bg-gradient-to-tr from-amber-400 via-rose-500 to-purple-600';
+                return (
+                <div key={story.id} className="relative flex-shrink-0 w-[92px]">
+                  {storyNote && (
+                    <span className="absolute -top-4 left-1/2 -translate-x-1/2 z-20 max-w-[90px] px-2 py-0.5 rounded-xl bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 shadow-sm text-[9px] font-semibold text-zinc-700 dark:text-zinc-200 truncate pointer-events-none">
+                      {storyNote.moodEmoji || ''} {storyNote.text}
+                    </span>
+                  )}
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
                       const origIdx = stories.findIndex((s) => s.id === story.id);
                       onOpenStoryViewer(origIdx >= 0 ? origIdx : idx);
-                    }
-                  }}
-                  className="relative flex-shrink-0 w-[92px] h-[148px] rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-200/70 dark:border-zinc-800 group cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                >
-                  {story.mediaUrl ? (
-                    story.isVideo ? (
-                      <SmartVideo
-                        src={story.mediaUrl}
-                        muted
-                        playsInline
-                        preload="metadata"
-                        disableRetryButton
-                        filter={story.filter || 'none'}
-                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                      />
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        const origIdx = stories.findIndex((s) => s.id === story.id);
+                        onOpenStoryViewer(origIdx >= 0 ? origIdx : idx);
+                      }
+                    }}
+                    className={`relative w-[92px] h-[148px] rounded-2xl overflow-hidden bg-zinc-900 border group cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-rose-500 ${
+                      story.isCloseFriends ? 'border-emerald-500/70' : 'border-zinc-200/70 dark:border-zinc-800'
+                    }`}
+                  >
+                    {story.mediaUrl ? (
+                      story.isVideo ? (
+                        <SmartVideo
+                          src={story.mediaUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          disableRetryButton
+                          filter={story.filter || 'none'}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                      ) : (
+                        <img
+                          src={story.mediaUrl}
+                          alt={story.authorName}
+                          style={{ filter: story.filter || 'none' }}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                      )
                     ) : (
                       <img
-                        src={story.mediaUrl}
+                        src={story.authorAvatar}
                         alt={story.authorName}
-                        style={{ filter: story.filter || 'none' }}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                       />
-                    )
-                  ) : (
-                    <img
-                      src={story.authorAvatar}
-                      alt={story.authorName}
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
-                  )}
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/20 pointer-events-none" />
-                  <div className="absolute top-2 left-2 p-[2px] rounded-full bg-gradient-to-tr from-amber-400 via-rose-500 to-purple-600 shadow-sm">
-                    <img
-                      src={story.authorAvatar}
-                      alt={story.authorName}
-                      className="w-7 h-7 rounded-full object-cover ring-1.5 ring-black"
-                    />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/15 to-black/20 pointer-events-none" />
+                    <div className={`absolute top-2 left-2 p-[2px] rounded-full ${ringClass} shadow-sm`}>
+                      <img
+                        src={story.authorAvatar}
+                        alt={story.authorName}
+                        className="w-7 h-7 rounded-full object-cover ring-1.5 ring-black"
+                      />
+                    </div>
+                    {story.isCloseFriends && (
+                      <span className="absolute top-2 right-2 w-4 h-4 rounded-full bg-emerald-500 text-white text-[8px] flex items-center justify-center shadow" title="Close Friends">
+                        <i className="fa-solid fa-star"></i>
+                      </span>
+                    )}
+                    <span className="absolute bottom-2 left-2 right-2 text-[11px] font-semibold text-white truncate drop-shadow">
+                      @{story.authorUsername}
+                    </span>
                   </div>
-                  <span className="absolute bottom-2 left-2 right-2 text-[11px] font-semibold text-white truncate drop-shadow">
-                    @{story.authorUsername}
-                  </span>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -1192,7 +1316,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
             </p>
           </div>
         ) : (
-          filteredPosts.map((post) => {
+          filteredPosts.map((post, idx) => {
             const isLiked = post.likes && post.likes.includes(currentUser.uid);
             const isAuthor = canViewViewerIdentities(post.authorId, currentUser.uid);
             const postViewTotal =
@@ -1213,8 +1337,8 @@ export const FeedView: React.FC<FeedViewProps> = ({
               : 'none';
 
             return (
+              <React.Fragment key={post.id}>
               <article
-                key={post.id}
                 id={`post-card-${post.id}`}
                 data-song-post-id={post.song || (post.songSegments && post.songSegments.length > 0) ? post.id : undefined}
                 className={`bg-white dark:bg-[#111115] rounded-2xl border overflow-hidden transition-colors ${
@@ -1535,6 +1659,27 @@ export const FeedView: React.FC<FeedViewProps> = ({
 
                     <button
                       type="button"
+                      data-testid={`repost-post-${post.id}`}
+                      onClick={() => {
+                        const next = toggleRepostPost(currentUser.uid, post.id);
+                        setRepostedPostIds(next);
+                        onShowToast(next.includes(post.id) ? 'Reposted to your profile!' : 'Repost removed', 'info');
+                      }}
+                      className={`flex items-center gap-1 text-sm font-semibold transition-colors cursor-pointer ${
+                        repostedPostIds.includes(post.id)
+                          ? 'text-emerald-500'
+                          : 'text-gray-500 hover:text-emerald-500'
+                      }`}
+                      title="Repost"
+                    >
+                      <i className="fa-solid fa-retweet text-lg"></i>
+                      {repostedPostIds.includes(post.id) && (
+                        <span className="text-xs tabular-nums">1</span>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
                       data-testid={`share-post-${post.id}`}
                       onClick={() => handleShare(post)}
                       className="text-gray-500 hover:text-purple-500 transition-colors flex items-center gap-1 cursor-pointer"
@@ -1542,7 +1687,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                     >
                       <i className="fa-regular fa-paper-plane text-lg"></i>
                       {(post.shares || []).length > 0 && (
-                        <span className="text-xs font-semibold">{(post.shares || []).length}</span>
+                        <span className="text-xs font-semibold tabular-nums">{(post.shares || []).length}</span>
                       )}
                     </button>
 
@@ -1582,6 +1727,25 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid={`save-post-${post.id}`}
+                      aria-label={savedPostIds.includes(post.id) ? 'Remove bookmark' : 'Save post'}
+                      onClick={() => {
+                        const next = toggleSavedPost(currentUser.uid, post.id);
+                        setSavedPostIds(next);
+                        onShowToast(next.includes(post.id) ? 'Saved to Profile → Saved' : 'Removed from Saved', 'success');
+                      }}
+                      className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                        savedPostIds.includes(post.id)
+                          ? 'text-zinc-950 dark:text-white bg-zinc-200/80 dark:bg-zinc-800'
+                          : 'text-zinc-500 hover:text-zinc-900 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                      }`}
+                      title="Save post"
+                    >
+                      <i className={`${savedPostIds.includes(post.id) ? 'fa-solid' : 'fa-regular'} fa-bookmark text-base`}></i>
+                    </button>
+
                     {/* Viewers list is STRICTLY uploader-only; non-uploaders only see public view count */}
                     {isAuthor ? (
                       <button
@@ -1617,6 +1781,28 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   </div>
                 </div>
 
+                {/* Social Proof Liked-by Line */}
+                {(post.likes || []).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveActivityPost(post)}
+                    className="px-4 pb-1 text-left text-[11px] text-zinc-600 dark:text-zinc-400 hover:underline cursor-pointer tabular-nums"
+                  >
+                    Liked by{' '}
+                    <span className="font-bold text-zinc-900 dark:text-zinc-200">
+                      {isLiked ? 'you' : 'NOVA community'}
+                    </span>
+                    {(post.likes || []).length > 1 && (
+                      <>
+                        {' '}and{' '}
+                        <span className="font-bold text-zinc-900 dark:text-zinc-200">
+                          {(post.likes || []).length - 1} other{(post.likes || []).length - 1 === 1 ? '' : 's'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                )}
+
                 {/* Post Caption */}
                 <div className="px-4 py-1 text-sm text-gray-800 dark:text-gray-200">
                   <span className="font-bold mr-1">{post.authorName}</span>
@@ -1638,6 +1824,22 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         )
                       : post.content}
                   </span>
+                  {(post.content || '').trim().length > 12 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTranslatedPostIds((prev) => ({ ...prev, [post.id]: !prev[post.id] }))
+                      }
+                      className="ml-2 text-[11px] font-semibold text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                    >
+                      {translatedPostIds[post.id] ? 'Hide translation' : 'See translation'}
+                    </button>
+                  )}
+                  {translatedPostIds[post.id] && (
+                    <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400 italic">
+                      Original caption · {post.content}
+                    </p>
+                  )}
                 </div>
 
                 {/* Hidden Comments Trigger (Comments are NEVER rendered inline outside until tapped) */}
@@ -1660,6 +1862,56 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   </button>
                 </div>
               </article>
+
+              {/* Suggested Reels Carousel (Screenshot #7 inspiration) */}
+              {visibleReels.length > 0 && idx === 0 && (
+                <div className="my-5 rounded-2xl bg-white dark:bg-[#111115] border border-zinc-200/80 dark:border-zinc-800/80 p-3.5 sm:p-4 shadow-sm">
+                  <div className="flex items-center justify-between mb-3">
+                    <h3 className="text-xs font-bold text-zinc-900 dark:text-white flex items-center gap-2">
+                      <i className="fa-solid fa-clapperboard text-rose-500"></i>
+                      <span>Suggested reels</span>
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate?.('reels')}
+                      className="text-[11px] font-semibold text-rose-500 hover:underline cursor-pointer"
+                    >
+                      Watch all
+                    </button>
+                  </div>
+                  <div className="flex gap-2.5 overflow-x-auto pb-1 no-scrollbar">
+                    {visibleReels.slice(0, 8).map((rl) => (
+                      <button
+                        key={rl.id}
+                        type="button"
+                        onClick={() => (onOpenReel ? onOpenReel(rl.id) : onNavigate?.('reels'))}
+                        className="relative flex-shrink-0 w-[124px] h-[200px] rounded-2xl overflow-hidden bg-zinc-900 border border-zinc-200/60 dark:border-zinc-800 group cursor-pointer text-left"
+                      >
+                        <SmartVideo
+                          src={rl.videoUrl}
+                          muted
+                          playsInline
+                          preload="metadata"
+                          disableRetryButton
+                          filter={rl.filter || 'none'}
+                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/10 to-transparent pointer-events-none" />
+                        <span className="absolute top-2 right-2 w-6 h-6 rounded-full bg-black/50 text-white text-[9px] flex items-center justify-center">
+                          <i className="fa-solid fa-play ml-0.5"></i>
+                        </span>
+                        <div className="absolute inset-x-2 bottom-2">
+                          <p className="text-[10px] font-bold text-white truncate">@{rl.authorUsername}</p>
+                          {rl.caption && (
+                            <p className="text-[9px] text-white/80 truncate">{rl.caption}</p>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              </React.Fragment>
             );
           })
         )}
@@ -1809,7 +2061,7 @@ export const FeedView: React.FC<FeedViewProps> = ({
                   onClick={() => onNavigate('messages')}
                   className="p-2.5 rounded-xl bg-zinc-100/80 dark:bg-[#18181D] hover:bg-zinc-200/80 dark:hover:bg-zinc-800 text-left transition-colors cursor-pointer"
                 >
-                  <i className="fa-brands fa-whatsapp text-emerald-500 text-sm mb-1 block"></i>
+                  <i className="fa-solid fa-comments text-emerald-500 text-sm mb-1 block"></i>
                   <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 block">
                     Messenger
                   </span>
@@ -1907,6 +2159,16 @@ export const FeedView: React.FC<FeedViewProps> = ({
                         className="w-full max-h-64"
                         stageClassName="max-h-64"
                       />
+                      {storyStickersDraft.length > 0 && (
+                        <StoryStickerOverlay
+                          stickers={storyStickersDraft}
+                          currentUser={currentUser}
+                          interactive={false}
+                          onRemoveSticker={(id) =>
+                            setStoryStickersDraft((prev) => prev.filter((s) => s.id !== id))
+                          }
+                        />
+                      )}
                       <button
                         type="button"
                         aria-label="Remove staged story media"
@@ -2172,16 +2434,183 @@ export const FeedView: React.FC<FeedViewProps> = ({
                 )}
               </div>
 
+              {/* Interactive Story Stickers Drawer & Close Friends (Screenshots #3, #5, #6) */}
+              <div className="space-y-2 rounded-2xl bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200 dark:border-zinc-700/70 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    data-testid="story-toggle-stickers-btn"
+                    onClick={() => setShowStickerDrawer((v) => !v)}
+                    className="text-xs font-bold text-zinc-900 dark:text-white flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <i className="fa-solid fa-face-smile-wink text-amber-500"></i>
+                    <span>Interactive Stickers ({storyStickersDraft.length})</span>
+                    <i className={`fa-solid fa-chevron-${showStickerDrawer ? 'up' : 'down'} text-[10px] text-zinc-400`}></i>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStoryIsCloseFriends((v) => !v)}
+                    className={`px-2.5 py-1 rounded-full text-[10px] font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                      storyIsCloseFriends
+                        ? 'bg-emerald-500 text-white shadow-sm'
+                        : 'bg-zinc-200 dark:bg-zinc-700 text-zinc-600 dark:text-zinc-300'
+                    }`}
+                  >
+                    <i className="fa-solid fa-star text-[9px]"></i>
+                    <span>{storyIsCloseFriends ? 'Close Friends' : 'Your Story'}</span>
+                  </button>
+                </div>
+
+                {showStickerDrawer && (
+                  <div className="space-y-2.5 pt-2 border-t border-zinc-200 dark:border-zinc-700/70">
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {STICKER_DRAWER_ITEMS.map((item) => (
+                        <button
+                          key={item.kind}
+                          type="button"
+                          onClick={() => {
+                            setStickerKindDraft(item.kind);
+                            setStickerLabelDraft(item.defaultLabel);
+                          }}
+                          className={`px-2 py-1.5 rounded-xl text-[10px] font-extrabold transition-all cursor-pointer border ${
+                            stickerKindDraft === item.kind
+                              ? `bg-gradient-to-r ${item.accent} text-white border-transparent shadow-sm`
+                              : 'bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-700'
+                          }`}
+                        >
+                          {item.badgeText}
+                        </button>
+                      ))}
+                    </div>
+
+                    <input
+                      type="text"
+                      value={stickerLabelDraft}
+                      onChange={(e) => setStickerLabelDraft(e.target.value)}
+                      placeholder="Sticker prompt or text..."
+                      className="w-full rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs text-zinc-900 dark:text-white"
+                    />
+
+                    {(stickerKindDraft === 'poll' || stickerKindDraft === 'quiz') && (
+                      <div className={`grid gap-1.5 ${stickerKindDraft === 'quiz' ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                        <input
+                          type="text"
+                          value={stickerOptA}
+                          onChange={(e) => setStickerOptA(e.target.value)}
+                          placeholder="Option A"
+                          className="rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-[11px] text-zinc-900 dark:text-white"
+                        />
+                        <input
+                          type="text"
+                          value={stickerOptB}
+                          onChange={(e) => setStickerOptB(e.target.value)}
+                          placeholder="Option B"
+                          className="rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-[11px] text-zinc-900 dark:text-white"
+                        />
+                        {stickerKindDraft === 'quiz' && (
+                          <input
+                            type="text"
+                            value={stickerOptC}
+                            onChange={(e) => setStickerOptC(e.target.value)}
+                            placeholder="Option C"
+                            className="rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-[11px] text-zinc-900 dark:text-white"
+                          />
+                        )}
+                      </div>
+                    )}
+
+                    {stickerKindDraft === 'quiz' && (
+                      <div className="flex items-center gap-1.5 text-[10px] text-zinc-500">
+                        <span>Correct:</span>
+                        {[0, 1, 2].map((i) => (
+                          <button
+                            key={i}
+                            type="button"
+                            onClick={() => setStickerCorrectIdx(i)}
+                            className={`px-2 py-0.5 rounded font-bold cursor-pointer ${
+                              stickerCorrectIdx === i ? 'bg-emerald-500 text-white' : 'bg-zinc-200 dark:bg-zinc-700 text-zinc-700 dark:text-zinc-200'
+                            }`}
+                          >
+                            {['A', 'B', 'C'][i]}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {stickerKindDraft === 'countdown' && (
+                      <div className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
+                        <span>Ends in (hours):</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={99}
+                          value={stickerHours}
+                          onChange={(e) => setStickerHours(Math.max(1, Math.min(99, Number(e.target.value) || 1)))}
+                          className="w-16 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-xs"
+                        />
+                      </div>
+                    )}
+
+                    {stickerKindDraft === 'link' && (
+                      <input
+                        type="url"
+                        value={stickerLinkUrl}
+                        onChange={(e) => setStickerLinkUrl(e.target.value)}
+                        placeholder="https://..."
+                        className="w-full rounded-xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 px-3 py-1.5 text-xs text-zinc-900 dark:text-white"
+                      />
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const draft = attachStickerDraft(
+                          storyStickersDraft,
+                          stickerKindDraft,
+                          stickerLabelDraft,
+                          {
+                            options: stickerKindDraft === 'quiz' ? [stickerOptA, stickerOptB, stickerOptC] : [stickerOptA, stickerOptB],
+                            correctIndex: stickerCorrectIdx,
+                            hoursFromNow: stickerHours,
+                            linkUrl: stickerLinkUrl
+                          }
+                        );
+                        setStoryStickersDraft((prev) => [...prev.slice(0, 2), draft]);
+                        setStickerLabelDraft('');
+                        onShowToast(`${stickerKindDraft.toUpperCase()} sticker added!`, 'success');
+                      }}
+                      className="w-full py-1.5 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-xs font-bold cursor-pointer"
+                    >
+                      + Add Sticker to Story
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <button
                 type="submit"
                 disabled={storyUploading || !storyMedia}
-                className="w-full py-3 rounded-xl bg-gradient-to-r from-pink-600 to-purple-600 text-white font-semibold text-sm shadow-md hover:opacity-95 transition-opacity disabled:opacity-60"
+                className={`w-full py-3 rounded-xl text-white font-semibold text-sm shadow-md hover:opacity-95 transition-opacity disabled:opacity-60 ${
+                  storyIsCloseFriends
+                    ? 'bg-gradient-to-r from-emerald-500 to-teal-600'
+                    : 'bg-gradient-to-r from-pink-600 to-purple-600'
+                }`}
               >
-                {storyUploading ? 'Publishing...' : 'Publish Story'}
+                {storyUploading ? 'Publishing...' : storyIsCloseFriends ? 'Share to Close Friends' : 'Publish Story'}
               </button>
             </form>
           </div>
         </div>
+      )}
+
+      {showNoteModal && (
+        <NoteBubbleModal
+          currentUser={currentUser}
+          existingNote={activeNotes[currentUser.uid] || null}
+          onClose={() => setShowNoteModal(false)}
+          onUpdated={setActiveNotes}
+          onShowToast={onShowToast}
+        />
       )}
 
       {/* EDIT POST MODAL */}
@@ -2622,7 +3051,6 @@ export const FeedView: React.FC<FeedViewProps> = ({
         onClose={() => setShareContent(null)}
         currentUser={currentUser}
         content={shareContent}
-        onOpenWhatsAppInsideNova={onOpenWhatsAppInsideNova}
         onShared={() => {
           if (shareContent?.type === 'post') {
             const target = posts.find((p) => p.id === shareContent.id);

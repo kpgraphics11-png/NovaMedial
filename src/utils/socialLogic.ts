@@ -2242,19 +2242,36 @@ export function isPublicWebUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    const host = parsed.hostname.toLowerCase();
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (
       !host ||
       host === 'localhost' ||
-      host === '127.0.0.1' ||
+      host.endsWith('.localhost') ||
+      host === '::' ||
       host === '::1' ||
-      host === '0.0.0.0' ||
+      host.startsWith('::ffff:') ||
       host.endsWith('.local') ||
       host.endsWith('.internal') ||
+      host.endsWith('.arpa') ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata' ||
+      (!host.includes('.') && !host.includes(':')) ||
+      /^(0x[0-9a-f]+|\d+)$/i.test(host) ||
+      /^0\./.test(host) ||
+      /^127\./.test(host) ||
       /^10\./.test(host) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
       /^192\.168\./.test(host) ||
+      /^192\.0\.(0|2)\./.test(host) ||
+      /^198\.(1[89]|51\.100)\./.test(host) ||
+      /^203\.0\.113\./.test(host) ||
       /^169\.254\./.test(host) ||
-      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      /^(22[4-9]|23\d|24\d|25[0-5])\./.test(host) ||
+      /^(fc|fd)[0-9a-f]{2}:/i.test(host) ||
+      /^fe[89ab][0-9a-f]:/i.test(host) ||
+      /^ff[0-9a-f]{2}:/i.test(host)
     ) {
       return false;
     }
@@ -2593,7 +2610,14 @@ export function normalizeAiImageSvg(rawInput: string): string | null {
   if (!svgMatch) return null;
   let svg = svgMatch[0]
     .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/<foreignObject[^>]*\/>/gi, '')
+    .replace(/<(iframe|object|embed|applet|frame|frameset|link|meta|base)[\s\S]*?(<\/\1>|\/?>)/gi, '')
+    .replace(/<set\b[^>]*attributeName\s*=\s*(['"])?(xlink:)?href\b[^>]*>/gi, '')
+    .replace(/<animate\b[^>]*attributeName\s*=\s*(['"])?(xlink:)?href\b[^>]*>/gi, '')
     .replace(/\son[a-z]+\s*=\s*(['"])[\s\S]*?\1/gi, '')
+    .replace(/\son[a-z]+\s*=\s*[^\s>]+/gi, '')
+    .replace(/\s(xlink:)?href\s*=\s*(['"])\s*(javascript:|vbscript:|data:text\/html|https?:\/\/|\/\/)[\s\S]*?\2/gi, '')
     .replace(/javascript:/gi, '');
   if (!/xmlns=/.test(svg)) {
     svg = svg.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
@@ -6755,6 +6779,105 @@ export function classifyMediaPermissionError(
     state: 'denied',
     shouldShowAllowAction: true,
     reason: 'Could not access microphone/camera. Tap Allow below to grant access.'
+  };
+}
+
+export function diagnoseCallMediaFailure(params: {
+  err: any;
+  callType: 'voice' | 'video';
+  isSecureContext: boolean;
+  isInIframe?: boolean;
+  hasMicHardware?: boolean;
+  hasCamHardware?: boolean;
+}): {
+  headline: string;
+  detail: string;
+  toastMessage: string;
+  canTryVoiceOnly: boolean;
+  shouldShowOpenTab: boolean;
+  shouldShowUnlockSteps: boolean;
+} {
+  const { err, callType, isSecureContext, isInIframe, hasMicHardware, hasCamHardware } = params;
+  const name = String(err?.name || '');
+  const msg = String(err?.message || '').toLowerCase();
+
+  if (!isSecureContext) {
+    return {
+      headline: 'HTTPS Required for Mic & Camera',
+      detail: 'Browsers disable microphone and camera on non-HTTPS links. Open NOVA over HTTPS to place calls.',
+      toastMessage: 'Open NOVA on an HTTPS link to allow Microphone & Camera.',
+      canTryVoiceOnly: false,
+      shouldShowOpenTab: Boolean(isInIframe),
+      shouldShowUnlockSteps: false
+    };
+  }
+
+  if (
+    hasMicHardware === false ||
+    name === 'NotFoundError' ||
+    name === 'DevicesNotFoundError' ||
+    /device not found|requested device not found/i.test(msg)
+  ) {
+    const missingBoth = hasMicHardware === false && hasCamHardware === false;
+    return {
+      headline: missingBoth ? 'No Microphone or Camera Detected' : callType === 'video' && hasMicHardware !== false ? 'Camera Not Found — Voice Ready' : 'Microphone Not Detected',
+      detail:
+        missingBoth
+          ? 'Connect a headset, mic, or webcam to this device, then tap Retry.'
+          : callType === 'video' && hasMicHardware !== false
+          ? 'Your camera could not be detected, but you can switch to Voice Call or reconnect your camera.'
+          : 'No active microphone was found on this device. Plug in a mic or check system sound input.',
+      toastMessage:
+        callType === 'video' && hasMicHardware !== false
+          ? 'Camera not found — tap Switch to Voice Call or connect a camera.'
+          : 'No microphone hardware detected on this device.',
+      canTryVoiceOnly: callType === 'video' && hasMicHardware !== false,
+      shouldShowOpenTab: false,
+      shouldShowUnlockSteps: false
+    };
+  }
+
+  if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
+    return {
+      headline: 'Adjusting Media Quality',
+      detail: 'Your device rejected HD camera constraints. Tap Allow below to connect in compatible mode.',
+      toastMessage: 'Camera resolution unsupported — retrying standard mode.',
+      canTryVoiceOnly: callType === 'video',
+      shouldShowOpenTab: false,
+      shouldShowUnlockSteps: false
+    };
+  }
+
+  if (name === 'NotReadableError' || name === 'TrackStartError' || /in use|busy|could not start/i.test(msg)) {
+    return {
+      headline: 'Mic or Camera Busy in Another App',
+      detail: 'Close other video/recording tabs or apps using your mic/camera, then tap Allow below.',
+      toastMessage: 'Microphone/Camera is busy in another app — close it and retry.',
+      canTryVoiceOnly: callType === 'video',
+      shouldShowOpenTab: false,
+      shouldShowUnlockSteps: false
+    };
+  }
+
+  if (isInIframe && (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError' || /permission|denied|not allowed/i.test(msg))) {
+    return {
+      headline: 'Permission Blocked Inside Preview Frame',
+      detail: 'Your browser blocked Mic/Camera inside this embedded frame. Tap Unlock Steps or open NOVA in a Full Tab to allow permissions.',
+      toastMessage: 'Browser blocked Mic/Camera in this frame — open in Full Tab or allow via browser Lock icon.',
+      canTryVoiceOnly: callType === 'video',
+      shouldShowOpenTab: true,
+      shouldShowUnlockSteps: true
+    };
+  }
+
+  const base = classifyMediaPermissionError(err, { isSecureContext });
+  return {
+    headline: callType === 'video' ? 'Mic & Camera Permission Needed' : 'Microphone Permission Needed',
+    detail: base.reason,
+    toastMessage: base.reason,
+    canTryVoiceOnly: callType === 'video',
+    shouldShowOpenTab: Boolean(isInIframe),
+    shouldShowUnlockSteps: true
   };
 }
 

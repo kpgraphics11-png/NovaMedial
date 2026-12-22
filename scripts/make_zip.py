@@ -30,6 +30,8 @@ def build_zip(out_path='/tmp/nova-social-app.zip'):
             for file in sorted(files):
                 if file in ('nova-social-app.zip', 'bun.lock', 'dist-server.js') or file.endswith(('.apk', '.idsig', '.zip')):
                     continue
+                if file == '.env' or (file.startswith('.env.') and file != '.env.example'):
+                    continue
                 full_path = os.path.join(root, file)
                 rel_path = os.path.relpath(full_path, '.')
                 arcname = os.path.join(root_folder, rel_path)

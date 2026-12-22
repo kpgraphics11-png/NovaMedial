@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useState } from 'react';
 
-import { classifyMediaPermissionError } from '../utils/socialLogic.ts';
+import { diagnoseCallMediaFailure } from '../utils/socialLogic.ts';
 
 interface PermissionModalProps {
   isOpen: boolean;
@@ -13,34 +13,91 @@ export const PermissionModal: React.FC<PermissionModalProps> = ({
   onClose,
   onShowToast
 }) => {
+  const [requesting, setRequesting] = useState(false);
+  const [diagnosis, setDiagnosis] = useState<{
+    headline: string;
+    detail: string;
+    shouldShowOpenTab: boolean;
+  } | null>(null);
+
   if (!isOpen) return null;
 
-  const handleRequestMedia = async () => {
-    const isSecure = typeof window !== 'undefined' ? window.isSecureContext : true;
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      const classified = classifyMediaPermissionError(new Error('mediaDevices unavailable'), {
-        isSecureContext: isSecure
-      });
-      onShowToast(classified.reason, 'error');
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
-      stream.getTracks().forEach((t) => t.stop());
-      onShowToast('Microphone & Camera permissions granted!', 'success');
-      onClose();
-    } catch {
-      // Try audio only
+  const isInIframe =
+    typeof window !== 'undefined' &&
+    (() => {
       try {
-        const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        audioStream.getTracks().forEach((t) => t.stop());
-        onShowToast('Microphone permission granted!', 'success');
-        onClose();
-      } catch (err: any) {
-        const classified = classifyMediaPermissionError(err, { isSecureContext: isSecure });
-        onShowToast(classified.reason, 'error');
+        return window.self !== window.top;
+      } catch {
+        return true;
       }
+    })();
+
+  const detectHardware = async (): Promise<{ hasMic?: boolean; hasCam?: boolean }> => {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+        return {};
+      }
+      const list = await navigator.mediaDevices.enumerateDevices();
+      if (!Array.isArray(list) || list.length === 0) return {};
+      return {
+        hasMic: list.some((d) => d.kind === 'audioinput'),
+        hasCam: list.some((d) => d.kind === 'videoinput')
+      };
+    } catch {
+      return {};
+    }
+  };
+
+  const handleRequestMedia = async () => {
+    if (requesting) return;
+    setRequesting(true);
+    const isSecure = typeof window !== 'undefined' ? window.isSecureContext : true;
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        const diag = diagnoseCallMediaFailure({
+          err: new Error('mediaDevices unavailable'),
+          callType: 'video',
+          isSecureContext: isSecure,
+          isInIframe
+        });
+        setDiagnosis(diag);
+        onShowToast(diag.toastMessage, 'error');
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+        stream.getTracks().forEach((t) => t.stop());
+        setDiagnosis(null);
+        onShowToast('Microphone & Camera permissions granted!', 'success');
+        onClose();
+      } catch {
+        try {
+          const audioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          audioStream.getTracks().forEach((t) => t.stop());
+          setDiagnosis(null);
+          onShowToast('Microphone permission granted!', 'success');
+          onClose();
+        } catch (err: any) {
+          const hw = await detectHardware();
+          const diag = diagnoseCallMediaFailure({
+            err,
+            callType: 'video',
+            isSecureContext: isSecure,
+            isInIframe,
+            hasMicHardware: hw.hasMic,
+            hasCamHardware: hw.hasCam
+          });
+          setDiagnosis({
+            headline: diag.headline,
+            detail: diag.detail,
+            shouldShowOpenTab: diag.shouldShowOpenTab
+          });
+          onShowToast(diag.toastMessage, 'error');
+        }
+      }
+    } finally {
+      setRequesting(false);
     }
   };
 
@@ -52,32 +109,47 @@ export const PermissionModal: React.FC<PermissionModalProps> = ({
         </div>
 
         <h3 className="text-xl font-bold font-display text-white">
-          Call & Audio Permission Required
+          {diagnosis ? diagnosis.headline : 'Call & Audio Permission Required'}
         </h3>
         <p className="text-xs text-gray-300 mt-2 leading-relaxed">
-          Microphone and camera access are required so your voice and video come through clearly during calls.
+          {diagnosis
+            ? diagnosis.detail
+            : 'Microphone and camera access are required so your voice and video come through clearly during calls.'}
         </p>
 
         <div className="mt-5 space-y-2">
           <button
             type="button"
+            disabled={requesting}
             onClick={handleRequestMedia}
-            className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white font-bold text-sm shadow-lg shadow-emerald-500/30 flex items-center justify-center gap-2 transition-all active:scale-95 cursor-pointer"
+            className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 disabled:opacity-60 text-white font-bold text-sm shadow-lg shadow-emerald-500/30 flex items-center justify-center gap-2 transition-all active:scale-95 cursor-pointer"
           >
-            <i className="fa-solid fa-circle-check"></i>
-            <span>Allow Permission Now</span>
+            <i className={`fa-solid ${requesting ? 'fa-spinner fa-spin' : 'fa-circle-check'}`}></i>
+            <span>{requesting ? 'Requesting Access...' : 'Allow Permission Now'}</span>
           </button>
+
+          {(diagnosis?.shouldShowOpenTab || isInIframe) && typeof window !== 'undefined' && (
+            <a
+              href={window.location.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full py-2.5 rounded-xl bg-purple-600/20 hover:bg-purple-600/30 border border-purple-400/40 text-purple-200 font-semibold text-xs flex items-center justify-center gap-2 transition-colors"
+            >
+              <i className="fa-solid fa-arrow-up-right-from-square"></i>
+              <span>Open NOVA in Full Browser Tab</span>
+            </a>
+          )}
         </div>
 
         <div className="mt-4 p-3 bg-gray-800/80 rounded-2xl border border-gray-700 text-left text-xs text-gray-400 space-y-1.5">
           <p>
-            <i className="fa-solid fa-lock text-purple-400 mr-1.5"></i> If no browser popup appears, tap the <b>Lock</b> icon in the address bar.
+            <i className="fa-solid fa-lock text-purple-400 mr-1.5"></i> If no browser popup appears, tap the <b>Lock / Tune</b> icon in the address bar.
           </p>
           <p>
             <i className="fa-solid fa-microphone text-purple-400 mr-1.5"></i> Set both <b>Microphone & Camera</b> permissions to <b>Allow</b>.
           </p>
           <p>
-            <i className="fa-solid fa-shield-halved text-purple-400 mr-1.5"></i> Open the app on an <b>https://</b> link so your browser does not block media permissions.
+            <i className="fa-solid fa-shield-halved text-purple-400 mr-1.5"></i> Use an <b>https://</b> full tab if embedded preview permissions are restricted.
           </p>
         </div>
 

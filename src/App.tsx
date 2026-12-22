@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import {
   User,
   Post,
@@ -8,31 +8,16 @@ import {
   Message,
   FloatingWatchSession
 } from './types/index.ts';
-import { api } from './services/api.ts';
+import { api, clearAuthToken } from './services/api.ts';
 import { Splash } from './components/Splash.tsx';
 import { AuthModal, DEFAULT_HUMAN_AVATAR } from './components/AuthModal.tsx';
 import { Navbar } from './components/Navbar.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 import { FeedView } from './components/FeedView.tsx';
-import { ExploreView } from './components/ExploreView.tsx';
-import { ReelsView } from './components/ReelsView.tsx';
-import { WatchView } from './components/WatchView.tsx';
-import { WebSearchView } from './components/WebSearchView.tsx';
-import { MessagesView } from './components/MessagesView.tsx';
-import { SpacesView } from './components/SpacesView.tsx';
-import { ProfileView } from './components/ProfileView.tsx';
-import { StoryViewer } from './components/StoryViewer.tsx';
-import { CreatePostModal } from './components/CreatePostModal.tsx';
 import { PermissionModal } from './components/PermissionModal.tsx';
-import { CallModal } from './components/CallModal.tsx';
-import { AdminPanel } from './components/AdminPanel.tsx';
-import { InstallModal } from './components/InstallModal.tsx';
-import { RequestsView } from './components/RequestsView.tsx';
-import { AiAssistantView } from './components/AiAssistantView.tsx';
-import { LiveMapView } from './components/LiveMapView.tsx';
 import { ProblemReportSection } from './components/ProblemReportSection.tsx';
-import { InAppBrowserModal } from './components/InAppBrowserModal.tsx';
 import { FloatingWatchMiniPlayer } from './components/FloatingWatchMiniPlayer.tsx';
+import { NovaViewErrorBoundary } from './components/NovaViewErrorBoundary.tsx';
 import {
   classifyNovaInAppUrl,
   filterBlockedItemsForViewer,
@@ -54,6 +39,30 @@ import {
   shouldAutoUpdateToBuild
 } from './utils/appUpdater.ts';
 import { registerWatchDownloadToast } from './utils/watchDownloadManager.ts';
+
+const ExploreView = lazy(() => import('./components/ExploreView.tsx').then((m) => ({ default: m.ExploreView })));
+const ReelsView = lazy(() => import('./components/ReelsView.tsx').then((m) => ({ default: m.ReelsView })));
+const WatchView = lazy(() => import('./components/WatchView.tsx').then((m) => ({ default: m.WatchView })));
+const WebSearchView = lazy(() => import('./components/WebSearchView.tsx').then((m) => ({ default: m.WebSearchView })));
+const MessagesView = lazy(() => import('./components/MessagesView.tsx').then((m) => ({ default: m.MessagesView })));
+const SpacesView = lazy(() => import('./components/SpacesView.tsx').then((m) => ({ default: m.SpacesView })));
+const ProfileView = lazy(() => import('./components/ProfileView.tsx').then((m) => ({ default: m.ProfileView })));
+const StoryViewer = lazy(() => import('./components/StoryViewer.tsx').then((m) => ({ default: m.StoryViewer })));
+const CreatePostModal = lazy(() => import('./components/CreatePostModal.tsx').then((m) => ({ default: m.CreatePostModal })));
+const CallModal = lazy(() => import('./components/CallModal.tsx').then((m) => ({ default: m.CallModal })));
+const AdminPanel = lazy(() => import('./components/AdminPanel.tsx').then((m) => ({ default: m.AdminPanel })));
+const InstallModal = lazy(() => import('./components/InstallModal.tsx').then((m) => ({ default: m.InstallModal })));
+const RequestsView = lazy(() => import('./components/RequestsView.tsx').then((m) => ({ default: m.RequestsView })));
+const AiAssistantView = lazy(() => import('./components/AiAssistantView.tsx').then((m) => ({ default: m.AiAssistantView })));
+const LiveMapView = lazy(() => import('./components/LiveMapView.tsx').then((m) => ({ default: m.LiveMapView })));
+const InAppBrowserModal = lazy(() => import('./components/InAppBrowserModal.tsx').then((m) => ({ default: m.InAppBrowserModal })));
+
+const ViewLoadingSkeleton: React.FC<{ label?: string }> = ({ label = 'Loading view...' }) => (
+  <div className="max-w-3xl mx-auto px-4 py-12 flex flex-col items-center justify-center gap-3 text-zinc-500 dark:text-zinc-400">
+    <div className="w-8 h-8 rounded-full border-2 border-zinc-300 dark:border-zinc-700 border-t-indigo-500 animate-spin" />
+    <span className="text-xs font-medium">{label}</span>
+  </div>
+);
 
 interface ToastItem {
   id: string;
@@ -105,11 +114,6 @@ export default function App() {
     channelName?: string;
     channelId?: string;
   } | null>(null);
-  const [pendingWhatsAppLaunch, setPendingWhatsAppLaunch] = useState<{
-    phone?: string;
-    text?: string;
-    matchedUser?: User | null;
-  } | null>(null);
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [isStandaloneInstalled, setIsStandaloneInstalled] = useState<boolean>(() =>
     typeof window !== 'undefined' &&
@@ -134,6 +138,7 @@ export default function App() {
     type: 'voice' | 'video';
     isIncoming?: boolean;
     incomingSdp?: any;
+    incomingNegotiationId?: string;
   } | null>(null);
 
   const [incomingCallInvite, setIncomingCallInvite] = useState<{
@@ -144,6 +149,7 @@ export default function App() {
     callerAvatar: string;
     callType: 'voice' | 'video';
     sdp: any;
+    negotiationId?: string;
   } | null>(null);
 
   const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
@@ -257,6 +263,31 @@ export default function App() {
   useEffect(() => {
     registerWatchDownloadToast(showToast);
     return () => registerWatchDownloadToast(null);
+  }, []);
+
+  // Global listener for revoked/expired HMAC session tokens from API or WebSocket close 4001
+  useEffect(() => {
+    const handleSessionRevoked = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ reason?: string }>).detail;
+      realtime.disconnect();
+      clearAuthToken();
+      if (activeCallRef.current?.callId) {
+        stopAndSuppressCallRingtone(activeCallRef.current.callId);
+        discardPrimedCallMediaStream(activeCallRef.current.callId);
+      }
+      setActiveCall(null);
+      setIncomingCallInvite(null);
+      setShowCreatePost(false);
+      setStoryViewerIndex(null);
+      setFloatingWatchSession(null);
+      watchSnapshotRef.current = null;
+      localStorage.removeItem('nova_user_session');
+      setCurrentUser(null);
+      setUnreadMessagesCount(0);
+      showToast(detail?.reason || 'Your session expired. Please sign in again.', 'error');
+    };
+    window.addEventListener('nova:session-revoked', handleSessionRevoked);
+    return () => window.removeEventListener('nova:session-revoked', handleSessionRevoked);
   }, []);
 
   const executeAutoDownloadIfNeeded = (reqs: DownloadRequestItem[], uid: string) => {
@@ -677,7 +708,8 @@ export default function App() {
             callerUsername: sig.callerUsername || 'member',
             callerAvatar: sig.callerAvatar || DEFAULT_HUMAN_AVATAR,
             callType: sig.callType || 'voice',
-            sdp: sig.sdp
+            sdp: sig.sdp,
+            negotiationId: sig.negotiationId || sig.signalMessage?.negotiationId
           };
           incomingCallInviteRef.current = invite;
           setIncomingCallInvite(invite);
@@ -885,6 +917,9 @@ export default function App() {
       api.logoutSession(uid).catch(() => {});
     }
     realtime.disconnect();
+    clearAuthToken();
+    setActiveCall(null);
+    setIncomingCallInvite(null);
     setCurrentUser(null);
     setUnreadMessagesCount(0);
     setFloatingWatchSession(null);
@@ -924,6 +959,10 @@ export default function App() {
 
   // Initiate Call (prime mic/camera synchronously inside the user tap gesture)
   const handleInitiateCall = (targetUser: User, type: 'voice' | 'video') => {
+    if (activeCallRef.current || incomingCallInviteRef.current) {
+      showToast('A call is already active. End the current call first.', 'info');
+      return;
+    }
     const callId = 'call_' + Date.now() + '_' + Math.random().toString(36).substring(2, 5);
     primeCallMediaStream(callId, type);
     setActiveCall({
@@ -967,7 +1006,8 @@ export default function App() {
       targetUser: caller,
       type: incomingCallInvite.callType,
       isIncoming: true,
-      incomingSdp: incomingCallInvite.sdp
+      incomingSdp: incomingCallInvite.sdp,
+      incomingNegotiationId: incomingCallInvite.negotiationId
     });
 
     setIncomingCallInvite(null);
@@ -1039,12 +1079,6 @@ export default function App() {
     }
   };
 
-  const openWhatsAppFromAnywhere = (phone?: string, text?: string, matchedUser?: User | null) => {
-    setInAppBrowserTarget(null);
-    setPendingWhatsAppLaunch({ phone: phone || '', text: text || '', matchedUser: matchedUser || null });
-    handleNavigate('messages');
-  };
-
   const openUrlInsideNova = (rawUrl: string, title?: string): boolean => {
     const cls = classifyNovaInAppUrl(rawUrl);
     if (cls.kind === 'invalid') {
@@ -1070,10 +1104,6 @@ export default function App() {
         channelName: cls.identifier.value
       });
       handleNavigate('watch');
-      return true;
-    }
-    if (cls.kind === 'whatsapp') {
-      openWhatsAppFromAnywhere(cls.phoneDigits, cls.text);
       return true;
     }
     setInAppBrowserTarget({ url: cls.url, title });
@@ -1155,8 +1185,10 @@ export default function App() {
             />
 
             {/* Dynamic View Panels */}
-            <main className="flex-1 min-w-0 max-w-full overflow-x-clip pb-24 lg:pb-8">
-              {currentTab === 'feed' && (
+            <main id="main-content" className="flex-1 min-w-0 max-w-full overflow-x-clip pb-24 lg:pb-8">
+              <NovaViewErrorBoundary key={currentTab} viewName={currentTab}>
+                <Suspense fallback={<ViewLoadingSkeleton />}>
+                  {currentTab === 'feed' && (
                 <FeedView
                   currentUser={currentUser}
                   posts={posts}
@@ -1176,7 +1208,6 @@ export default function App() {
                   onOpenCreatePost={() => setShowCreatePost(true)}
                   onNavigate={handleNavigate}
                   onOpenInAppUrl={openUrlInsideNova}
-                  onOpenWhatsAppInsideNova={openWhatsAppFromAnywhere}
                   onPostCreated={(newP) => setPosts((prev) => [newP, ...prev])}
                   onPostUpdated={(upP) =>
                     setPosts((prev) => prev.map((p) => (p.id === upP.id ? upP : p)))
@@ -1208,6 +1239,16 @@ export default function App() {
               {currentTab === 'explore' && (
                 <ExploreView
                   currentUser={currentUser}
+                  posts={posts}
+                  reels={reels}
+                  onOpenReel={(reelId) => {
+                    setFocusedReelId(reelId);
+                    setCurrentTab('reels');
+                  }}
+                  onOpenPost={(postId) => {
+                    setFocusedPostId(postId);
+                    setCurrentTab('feed');
+                  }}
                   onViewProfile={handleViewProfile}
                   onStartChat={handleStartChat}
                   onShowToast={showToast}
@@ -1225,7 +1266,6 @@ export default function App() {
                   initialReelId={focusedReelId}
                   onClearInitialReel={() => setFocusedReelId(null)}
                   onBackToFeed={() => handleNavigate('feed')}
-                  onOpenWhatsAppInsideNova={openWhatsAppFromAnywhere}
                   onShowToast={showToast}
                 />
               )}
@@ -1271,8 +1311,6 @@ export default function App() {
                   onOpenSharedContent={handleOpenSharedContent}
                   onViewProfile={handleViewProfile}
                   onOpenInAppUrl={openUrlInsideNova}
-                  pendingWhatsAppLaunch={pendingWhatsAppLaunch}
-                  onClearPendingWhatsAppLaunch={() => setPendingWhatsAppLaunch(null)}
                   onShowToast={showToast}
                   onConversationsRefresh={() => {
                     if (currentUser) refreshUnreadCount(currentUser.uid);
@@ -1301,6 +1339,13 @@ export default function App() {
                 <ProfileView
                   targetUid={viewProfileUid || currentUser.uid}
                   currentUser={currentUser}
+                  allPosts={posts}
+                  allReels={reels}
+                  allStories={stories}
+                  onOpenReel={(reelId) => {
+                    setFocusedReelId(reelId);
+                    setCurrentTab('reels');
+                  }}
                   onUpdateCurrentUser={(updated) => {
                     setCurrentUser(updated);
                     localStorage.setItem('nova_user_session', JSON.stringify(updated));
@@ -1339,14 +1384,16 @@ export default function App() {
                 </section>
               )}
 
-              {currentTab === 'admin' && currentUser?.role === 'admin' && (
-                <AdminPanel
-                  currentUser={currentUser}
-                  onViewProfile={handleViewProfile}
-                  onOpenInAppUrl={openUrlInsideNova}
-                  onShowToast={showToast}
-                />
-              )}
+                  {currentTab === 'admin' && currentUser?.role === 'admin' && (
+                    <AdminPanel
+                      currentUser={currentUser}
+                      onViewProfile={handleViewProfile}
+                      onOpenInAppUrl={openUrlInsideNova}
+                      onShowToast={showToast}
+                    />
+                  )}
+                </Suspense>
+              </NovaViewErrorBoundary>
             </main>
           </div>
         </div>
@@ -1354,40 +1401,47 @@ export default function App() {
 
       {/* Fullscreen Uncropped Story Viewer */}
       {storyViewerIndex !== null && currentUser && (
-        <StoryViewer
-          stories={visibleStories}
-          currentIndex={storyViewerIndex}
-          currentUser={currentUser}
-          downloadRequests={allDownloadRequests}
-          onDownloadRequestCreated={handleDownloadRequestCreated}
-          onDownloadCompleted={handleDownloadCompleted}
-          onClose={() => setStoryViewerIndex(null)}
-          onStoryUpdated={(upS) => {
-            setStories((prev) => prev.map((s) => (s.id === upS.id ? upS : s)));
-          }}
-          onStoryDeleted={(sid) => {
-            setStories((prev) => prev.filter((s) => s.id !== sid));
-          }}
-          onSendMessage={async (receiverId, text) => {
-            await api.sendMessage({
-              senderId: currentUser.uid,
-              receiverId,
-              text
-            });
-          }}
-          onOpenWhatsAppInsideNova={openWhatsAppFromAnywhere}
-          onShowToast={showToast}
-        />
+        <NovaViewErrorBoundary viewName="Story Viewer">
+          <Suspense fallback={null}>
+            <StoryViewer
+              stories={visibleStories}
+              currentIndex={storyViewerIndex}
+              currentUser={currentUser}
+              downloadRequests={allDownloadRequests}
+              onDownloadRequestCreated={handleDownloadRequestCreated}
+              onDownloadCompleted={handleDownloadCompleted}
+              onClose={() => setStoryViewerIndex(null)}
+              onStoryUpdated={(upS) => {
+                setStories((prev) => prev.map((s) => (s.id === upS.id ? upS : s)));
+              }}
+              onStoryDeleted={(sid) => {
+                setStories((prev) => prev.filter((s) => s.id !== sid));
+              }}
+              onSendMessage={async (receiverId, text) => {
+                await api.sendMessage({
+                  senderId: currentUser.uid,
+                  receiverId,
+                  text
+                });
+              }}
+              onShowToast={showToast}
+            />
+          </Suspense>
+        </NovaViewErrorBoundary>
       )}
 
       {/* Create Post Modal */}
       {showCreatePost && currentUser && (
-        <CreatePostModal
-          currentUser={currentUser}
-          onClose={() => setShowCreatePost(false)}
-          onPostCreated={(newP) => setPosts((prev) => [newP, ...prev])}
-          onShowToast={showToast}
-        />
+        <NovaViewErrorBoundary viewName="Create Post">
+          <Suspense fallback={null}>
+            <CreatePostModal
+              currentUser={currentUser}
+              onClose={() => setShowCreatePost(false)}
+              onPostCreated={(newP) => setPosts((prev) => [newP, ...prev])}
+              onShowToast={showToast}
+            />
+          </Suspense>
+        </NovaViewErrorBoundary>
       )}
 
       {/* Permission Guide Modal */}
@@ -1399,55 +1453,84 @@ export default function App() {
 
       {/* Active Call Modal */}
       {activeCall && currentUser && (
-        <CallModal
-          currentUser={currentUser}
-          activeCall={activeCall}
-          onEndCall={() => {
-            stopAndSuppressCallRingtone(activeCall.callId);
-            discardPrimedCallMediaStream(activeCall.callId);
-            setActiveCall(null);
-          }}
-          onShowToast={showToast}
-        />
+        <NovaViewErrorBoundary viewName="Call Studio">
+          <Suspense fallback={null}>
+            <CallModal
+              currentUser={currentUser}
+              activeCall={activeCall}
+              onEndCall={() => {
+                stopAndSuppressCallRingtone(activeCall.callId);
+                discardPrimedCallMediaStream(activeCall.callId);
+                setActiveCall(null);
+              }}
+              onShowToast={showToast}
+            />
+          </Suspense>
+        </NovaViewErrorBoundary>
       )}
 
-      {/* Incoming Call Ringing Dialog */}
+      {/* Incoming Call Studio Ringing Overlay */}
       {incomingCallInvite && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-gray-900 border border-purple-500/40 rounded-3xl p-6 text-center shadow-2xl relative">
-            <div className="relative w-24 h-24 mx-auto mb-4">
-              <div className="absolute inset-0 rounded-full bg-purple-500/30 animate-ping"></div>
+        <div
+          data-testid="incoming-call-overlay"
+          className="fixed inset-0 z-50 h-[100dvh] w-full bg-[#090d16]/96 backdrop-blur-2xl flex flex-col items-center justify-between px-6 py-[max(2.5rem,env(safe-area-inset-top))] pb-[max(2.5rem,env(safe-area-inset-bottom))] text-white"
+          style={{
+            background:
+              'radial-gradient(circle at 50% 38%, rgba(56, 189, 248, 0.14), rgba(15, 23, 42, 0.65) 45%, #090d16 82%)'
+          }}
+        >
+          <div className="flex items-center gap-2 text-xs text-slate-300/90">
+            <i className="fa-solid fa-lock text-[10px] text-emerald-400"></i>
+            <span>End-to-end encrypted</span>
+            <span aria-hidden="true">·</span>
+            <span>Incoming {incomingCallInvite.callType === 'video' ? 'HD Video' : 'HD Voice'} Call</span>
+          </div>
+
+          <div className="flex flex-col items-center text-center my-auto">
+            <div className="relative w-32 h-32 sm:w-36 sm:h-36 mb-6">
+              <div className="absolute -inset-3 rounded-full border border-emerald-400/25 bg-emerald-500/10 animate-ping" />
               <img
                 src={incomingCallInvite.callerAvatar}
                 alt={incomingCallInvite.callerName}
-                className="w-24 h-24 rounded-full object-cover ring-4 ring-purple-500 relative z-10"
+                className="w-full h-full rounded-full object-cover ring-2 ring-white/25 relative z-10 shadow-2xl"
               />
             </div>
-            <h3 className="text-xl font-bold font-display text-white">
+
+            <h3 className="text-2xl sm:text-3xl font-bold font-display text-white tracking-tight">
               {incomingCallInvite.callerName}
             </h3>
-            <p className="text-xs text-purple-400 mt-1 flex items-center justify-center gap-1.5 font-medium">
-              <i className="fa-solid fa-phone-volume"></i>
-              <span>Incoming {incomingCallInvite.callType === 'video' ? 'Video' : 'Voice'} Call...</span>
+            <p className="text-sm text-slate-400 mt-1">
+              @{incomingCallInvite.callerUsername || 'member'}
             </p>
+          </div>
 
-            <div className="flex items-center justify-center gap-6 mt-6">
+          <div className="flex items-center justify-center gap-12 sm:gap-16">
+            <div className="flex flex-col items-center gap-2">
               <button
                 type="button"
+                data-testid="incoming-call-decline-btn"
+                aria-label="Decline call"
                 onClick={handleDeclineIncomingCall}
-                className="w-14 h-14 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center text-xl shadow-lg shadow-red-500/40 transition-transform active:scale-95 cursor-pointer"
+                className="w-16 h-16 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center text-xl shadow-xl shadow-rose-600/35 active:scale-95 transition-all cursor-pointer"
                 title="Decline"
               >
                 <i className="fa-solid fa-phone-slash"></i>
               </button>
+              <span className="text-xs font-medium text-slate-300">Decline</span>
+            </div>
+
+            <div className="flex flex-col items-center gap-2">
               <button
                 type="button"
+                data-testid="incoming-call-accept-btn"
+                aria-label="Accept call"
                 onClick={handleAcceptIncomingCall}
-                className="w-14 h-14 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center text-xl shadow-lg shadow-emerald-500/40 transition-transform active:scale-95 animate-bounce cursor-pointer"
+                className="w-16 h-16 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-white flex items-center justify-center text-xl shadow-xl shadow-emerald-500/35 active:scale-95 transition-all cursor-pointer"
                 title="Accept Call"
               >
-                <i className="fa-solid fa-phone"></i>
+                <i className={`fa-solid ${incomingCallInvite.callType === 'video' ? 'fa-video' : 'fa-phone'}`}></i>
               </button>
+              <span className="text-xs font-medium text-slate-200">Accept</span>
             </div>
           </div>
         </div>
@@ -1473,25 +1556,30 @@ export default function App() {
       )}
 
       {/* Safe Phone App & Admin Package Install Modal (Admin Only) */}
-      {isAdmin && (
-        <InstallModal
-          isOpen={showInstallModal}
-          isAdmin={isAdmin}
-          onClose={() => setShowInstallModal(false)}
-          deferredPrompt={deferredPrompt}
-          onOpenInAppUrl={openUrlInsideNova}
-          onOpenWhatsAppInsideNova={openWhatsAppFromAnywhere}
-          onShowToast={showToast}
-        />
+      {isAdmin && showInstallModal && (
+        <Suspense fallback={null}>
+          <InstallModal
+            isOpen={showInstallModal}
+            isAdmin={isAdmin}
+            onClose={() => setShowInstallModal(false)}
+            deferredPrompt={deferredPrompt}
+            onOpenInAppUrl={openUrlInsideNova}
+            onShowToast={showToast}
+          />
+        </Suspense>
       )}
 
       {/* Global In-App Browser Modal (Opens any web/external link inside NOVA) */}
-      <InAppBrowserModal
-        target={inAppBrowserTarget}
-        onClose={() => setInAppBrowserTarget(null)}
-        onRouteSpecialUrl={(u, t) => openUrlInsideNova(u, t)}
-        onShowToast={showToast}
-      />
+      {inAppBrowserTarget && (
+        <Suspense fallback={null}>
+          <InAppBrowserModal
+            target={inAppBrowserTarget}
+            onClose={() => setInAppBrowserTarget(null)}
+            onRouteSpecialUrl={(u, t) => openUrlInsideNova(u, t)}
+            onShowToast={showToast}
+          />
+        </Suspense>
+      )}
 
       {/* YouTube-Style Floating Movable/Resizable PiP Mini-Player */}
       {currentUser && floatingWatchSession && currentTab !== 'watch' && (
